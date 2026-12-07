@@ -1,5 +1,6 @@
-//! The window top bar's plan usage readout: how much of the Claude plan's 5-hour and weekly limits
-//! is used and when they start over. Clicking it opens a chat's "Uso do plano" card.
+//! The window top bar's plan usage pill: how much of the Claude plan's 5-hour window is used and
+//! when it starts over, plus the weekly limit once that is the one about to bind. Clicking it opens
+//! a chat's "Uso do plano" card, which has the full breakdown.
 
 use std::time::{Duration, SystemTime};
 
@@ -9,9 +10,9 @@ use pathfinder_geometry::vector::{Vector2F, vec2f};
 use warp_core::ui::theme::color::internal_colors;
 use warpui::r#async::{SpawnedFutureHandle, Timer};
 use warpui::elements::{
-    Border, ChildAnchor, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment, Element,
-    Empty, Flex, Hoverable, MainAxisSize, MouseStateHandle, OffsetPositioning, ParentAnchor,
-    ParentElement, ParentOffsetBounds, Point, Radius, Rect, Stack, Text,
+    ChildAnchor, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment, Element, Empty, Flex,
+    Hoverable, MainAxisSize, MouseStateHandle, OffsetPositioning, ParentAnchor, ParentElement,
+    ParentOffsetBounds, Point, Radius, Rect, Stack, Text,
 };
 use warpui::event::DispatchedEvent;
 use warpui::fonts::{FamilyId, Properties, Weight};
@@ -31,23 +32,24 @@ use crate::native_chat::design::{ChatDesign, ChatDesignEvent};
 use crate::native_chat::session::{ClaudeChatSession, ClaudeChatSessionEvent};
 use crate::settings::ThemeSettings;
 
-const HEIGHT: f32 = 24.;
+const HEIGHT: f32 = 22.;
 /// The gap between the capsule's edge and a segment's hover background.
 const INSET: f32 = 2.;
 const SEGMENT_PADDING_X: f32 = 8.;
 const SEGMENT_SPACING: f32 = 6.;
-const RING_SIZE: f32 = 13.;
+const RING_SIZE: f32 = 12.;
 const VALUE_FONT_SIZE: f32 = 12.;
 const RESET_FONT_SIZE: f32 = 11.;
 const DIVIDER_HEIGHT: f32 = 12.;
 const MARGIN_RIGHT: f32 = 8.;
 const TOOLTIP_OFFSET: f32 = 6.;
-/// The gap between a value and its suffix, tighter than between the ring and the value.
+/// The gap between a value and its suffix or reset, tighter than between the ring and the value.
 const SUFFIX_SPACING: f32 = 3.;
-/// Below these window widths the weekly segment, then the reset countdown, give up their room to
-/// the rest of the title bar.
-const WEEKLY_MIN_WINDOW_WIDTH: f32 = 1000.;
+/// Below this window width the reset countdown gives up its room to the rest of the title bar.
 const RESET_MIN_WINDOW_WIDTH: f32 = 860.;
+/// From this much weekly use the weekly limit, not the 5-hour one, is what will stop the user
+/// first, so the pill shows it too.
+const WEEKLY_BINDING_PERCENT: f64 = 90.;
 /// The plan card's threshold for turning amber.
 const PLAN_WARNING_PERCENT: f64 = 75.;
 /// Lets a countdown tick land just after the minute it waits for has turned.
@@ -216,35 +218,34 @@ impl ChatUsageBar {
             } else {
                 look.value
             };
-            let mut row = Flex::row()
-                .with_main_axis_size(MainAxisSize::Min)
-                .with_cross_axis_alignment(CrossAxisAlignment::Center)
-                .with_spacing(SEGMENT_SPACING)
-                .with_child(ring(gauge.fraction, gauge.color, look.track, RING_SIZE))
-                .with_child(
-                    Flex::row()
-                        .with_main_axis_size(MainAxisSize::Min)
-                        .with_cross_axis_alignment(CrossAxisAlignment::Center)
-                        .with_spacing(SUFFIX_SPACING)
-                        .with_child(look.text(
-                            gauge.value.clone(),
-                            VALUE_FONT_SIZE,
-                            value_color,
-                            Weight::Medium,
-                        ))
-                        .with_children(gauge.suffix.map(|suffix| {
-                            look.text(suffix, RESET_FONT_SIZE, look.faint, Weight::Normal)
-                        }))
-                        .finish(),
-                );
+            let mut label =
+                Flex::row()
+                    .with_main_axis_size(MainAxisSize::Min)
+                    .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                    .with_spacing(SUFFIX_SPACING)
+                    .with_child(look.text(
+                        gauge.value.clone(),
+                        VALUE_FONT_SIZE,
+                        value_color,
+                        Weight::Medium,
+                    ))
+                    .with_children(gauge.suffix.map(|suffix| {
+                        look.text(suffix, RESET_FONT_SIZE, look.faint, Weight::Normal)
+                    }));
             if show_reset && let Some(reset) = &gauge.reset {
-                row.add_child(look.text(
-                    reset.clone(),
+                label.add_child(look.text(
+                    format!("· {reset}"),
                     RESET_FONT_SIZE,
                     look.faint,
                     Weight::Normal,
                 ));
             }
+            let row = Flex::row()
+                .with_main_axis_size(MainAxisSize::Min)
+                .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                .with_spacing(SEGMENT_SPACING)
+                .with_child(ring(gauge.fraction, gauge.color, look.track, RING_SIZE))
+                .with_child(label.finish());
             let height = segment_height();
             let mut segment = Container::new(
                 ConstrainedBox::new(row.finish())
@@ -279,7 +280,7 @@ impl ChatUsageBar {
         .finish()
     }
 
-    /// One rounded capsule holding `gauges`, split by thin dividers.
+    /// One rounded pill holding `gauges`, split by thin dividers.
     fn render_capsule(
         &self,
         gauges: &[&Gauge],
@@ -300,7 +301,6 @@ impl ChatUsageBar {
             Container::new(row.finish())
                 .with_uniform_padding(INSET)
                 .with_background_color(look.capsule)
-                .with_border(Border::all(1.).with_border_color(look.border))
                 .with_corner_radius(CornerRadius::with_all(Radius::Pixels(HEIGHT / 2.)))
                 .finish(),
         )
@@ -347,38 +347,51 @@ impl View for ChatUsageBar {
                 tooltip: String::new(),
             }
         };
-        let plan = limits.five_hour.as_ref().map(|window| Gauge {
-            reset: window
-                .resets_at
-                .map(|resets_at| compact_reset(remaining(resets_at, now))),
-            tooltip: window_tooltip(
-                "Sessão de 5 horas",
-                window,
-                conversation.total_cost_usd(),
-                now,
-            ),
-            ..window_gauge(window, &self.plan_mouse)
+        let weekly_binds = weekly_is_binding(limits);
+        let cost = conversation.total_cost_usd();
+        let plan = limits.five_hour.as_ref().map(|window| {
+            // With the weekly segment hidden, its figure still shows on hover.
+            let weekly = limits.seven_day.as_ref().filter(|_| !weekly_binds);
+            Gauge {
+                reset: window
+                    .resets_at
+                    .map(|resets_at| compact_reset(remaining(resets_at, now))),
+                tooltip: plan_tooltip(
+                    &[
+                        Some(("Sessão de 5 horas", window)),
+                        weekly.map(|weekly| ("Semana", weekly)),
+                    ],
+                    cost,
+                    now,
+                ),
+                ..window_gauge(window, &self.plan_mouse)
+            }
         });
-        let weekly = limits.seven_day.as_ref().map(|window| Gauge {
-            suffix: Some("sem"),
-            tooltip: window_tooltip("Semana", window, 0., now),
-            ..window_gauge(window, &self.weekly_mouse)
-        });
+        let weekly = limits
+            .seven_day
+            .as_ref()
+            .filter(|_| weekly_binds || plan.is_none())
+            .map(|window| Gauge {
+                suffix: plan.is_some().then_some("sem"),
+                reset: window
+                    .resets_at
+                    .filter(|_| plan.is_none())
+                    .map(|resets_at| compact_reset(remaining(resets_at, now))),
+                tooltip: plan_tooltip(
+                    &[Some(("Semana", window))],
+                    if plan.is_none() { cost } else { 0. },
+                    now,
+                ),
+                ..window_gauge(window, &self.weekly_mouse)
+            });
 
-        let all: Vec<&Gauge> = plan.iter().chain(weekly.iter()).collect();
-        let first: Vec<&Gauge> = all.iter().copied().take(1).collect();
+        let gauges: Vec<&Gauge> = plan.iter().chain(weekly.iter()).collect();
         WindowWidthSwitch::new(
-            vec![
-                (
-                    WEEKLY_MIN_WINDOW_WIDTH,
-                    self.render_capsule(&all, true, look, app),
-                ),
-                (
-                    RESET_MIN_WINDOW_WIDTH,
-                    self.render_capsule(&first, true, look, app),
-                ),
-            ],
-            self.render_capsule(&first, false, look, app),
+            vec![(
+                RESET_MIN_WINDOW_WIDTH,
+                self.render_capsule(&gauges, true, look, app),
+            )],
+            self.render_capsule(&gauges, false, look, app),
         )
         .finish()
     }
@@ -464,9 +477,9 @@ impl BarLook {
     }
 }
 
-/// The height of a segment inside the capsule's inset and border.
+/// The height of a segment inside the pill's inset.
 fn segment_height() -> f32 {
-    HEIGHT - 2. * INSET - 2.
+    HEIGHT - 2. * INSET
 }
 
 fn affects_bar(event: &ClaudeChatSessionEvent) -> bool {
@@ -504,6 +517,14 @@ fn headline_window(limits: &RateLimits) -> Option<&RateLimitWindow> {
     limits.five_hour.as_ref().or(limits.seven_day.as_ref())
 }
 
+/// Whether the weekly limit is close enough to run out before the 5-hour window does.
+fn weekly_is_binding(limits: &RateLimits) -> bool {
+    limits
+        .seven_day
+        .as_ref()
+        .is_some_and(|window| window.utilization_percent >= WEEKLY_BINDING_PERCENT)
+}
+
 fn remaining(resets_at: SystemTime, now: SystemTime) -> Duration {
     resets_at.duration_since(now).unwrap_or_default()
 }
@@ -534,9 +555,26 @@ fn compact_reset(remaining: Duration) -> String {
     }
 }
 
-/// A plan window's use, what's left of it and when it starts over, then the conversation's cost
-/// when there is one.
-fn window_tooltip(title: &str, window: &RateLimitWindow, cost_usd: f64, now: SystemTime) -> String {
+/// One line per plan window in `windows` with its use, what's left of it and when it starts over,
+/// then the conversation's cost when there is one.
+fn plan_tooltip(
+    windows: &[Option<(&str, &RateLimitWindow)>],
+    cost_usd: f64,
+    now: SystemTime,
+) -> String {
+    let mut lines: Vec<String> = windows
+        .iter()
+        .flatten()
+        .map(|(title, window)| window_line(title, window, now))
+        .collect();
+    if cost_usd > 0. {
+        lines.push(format!("Custo nesta conversa: {}", format_cost(cost_usd)));
+    }
+    lines.push("Clique para ver o uso do plano".to_owned());
+    lines.join("\n")
+}
+
+fn window_line(title: &str, window: &RateLimitWindow, now: SystemTime) -> String {
     let used = window.utilization_percent;
     let mut line = format!(
         "{title}: {} usado · {} restante",
@@ -546,12 +584,7 @@ fn window_tooltip(title: &str, window: &RateLimitWindow, cost_usd: f64, now: Sys
     if let Some(resets_at) = window.resets_at {
         line.push_str(&format!(" · {}", format_reset(remaining(resets_at, now))));
     }
-    let mut lines = vec![line];
-    if cost_usd > 0. {
-        lines.push(format!("Custo nesta conversa: {}", format_cost(cost_usd)));
-    }
-    lines.push("Clique para ver o uso do plano".to_owned());
-    lines.join("\n")
+    line
 }
 
 /// Shows the first child whose minimum window width the window meets, else `fallback`. It decides

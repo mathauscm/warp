@@ -51,34 +51,62 @@ fn headline_prefers_the_five_hour_window() {
 }
 
 #[test]
-fn window_tooltip_shows_use_what_is_left_reset_and_cost() {
+fn plan_tooltip_shows_use_what_is_left_reset_and_cost() {
     let now = SystemTime::now();
     let five_hour = window(32., Some(Duration::from_secs(3 * 3600 + 10 * 60)), now);
     assert_eq!(
-        window_tooltip("Sessão de 5 horas", &five_hour, 0.034, now),
+        plan_tooltip(&[Some(("Sessão de 5 horas", &five_hour)), None], 0.034, now),
         "Sessão de 5 horas: 32% usado · 68% restante · reinicia em 3h 10m\n\
          Custo nesta conversa: US$ 0,03\n\
          Clique para ver o uso do plano"
     );
     let weekly = window(23.4, Some(Duration::from_secs(3 * 86_400 + 4 * 3600)), now);
     assert_eq!(
-        window_tooltip("Semana", &weekly, 0., now),
+        plan_tooltip(&[Some(("Semana", &weekly))], 0., now),
         "Semana: 23% usado · 77% restante · reinicia em 3d 4h\n\
+         Clique para ver o uso do plano"
+    );
+    assert_eq!(
+        plan_tooltip(
+            &[
+                Some(("Sessão de 5 horas", &five_hour)),
+                Some(("Semana", &weekly))
+            ],
+            0.,
+            now
+        ),
+        "Sessão de 5 horas: 32% usado · 68% restante · reinicia em 3h 10m\n\
+         Semana: 23% usado · 77% restante · reinicia em 3d 4h\n\
          Clique para ver o uso do plano"
     );
 }
 
 #[test]
-fn window_tooltip_skips_a_missing_reset_and_never_goes_below_zero_left() {
+fn plan_tooltip_skips_a_missing_reset_and_never_goes_below_zero_left() {
     let now = SystemTime::now();
     assert_eq!(
-        window_tooltip("Semana", &window(0.3, None, now), 0., now),
+        plan_tooltip(&[Some(("Semana", &window(0.3, None, now)))], 0., now),
         "Semana: <1% usado · 100% restante\nClique para ver o uso do plano"
     );
     assert_eq!(
-        window_tooltip("Semana", &window(104., None, now), 0., now),
+        plan_tooltip(&[Some(("Semana", &window(104., None, now)))], 0., now),
         "Semana: 100% usado · 0% restante\nClique para ver o uso do plano"
     );
+}
+
+#[test]
+fn weekly_binds_only_near_its_limit() {
+    let now = SystemTime::now();
+    let limits = |weekly: Option<f64>| RateLimits {
+        five_hour: Some(window(40., None, now)),
+        seven_day: weekly.map(|percent| window(percent, None, now)),
+        status: None,
+    };
+    assert!(!weekly_is_binding(&limits(None)));
+    assert!(!weekly_is_binding(&limits(Some(11.))));
+    assert!(!weekly_is_binding(&limits(Some(89.4))));
+    assert!(weekly_is_binding(&limits(Some(90.))));
+    assert!(weekly_is_binding(&limits(Some(97.))));
 }
 
 #[test]

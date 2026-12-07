@@ -1,9 +1,10 @@
 //! Dropping a dragged tab onto a pane of the active tab merges the tab's panes
 //! into the active tab as splits, keeping their sessions running. The same
 //! works when dragging a group that holds a single tab, and dropping a Claude
-//! thread from the Threads panel opens it in a new split there.
+//! thread from the Threads panel opens it in a new split there, as do "Novo chat" and
+//! "Artefatos".
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use pathfinder_color::ColorU;
 use pathfinder_geometry::rect::RectF;
@@ -17,7 +18,10 @@ use warpui::{AppContext, EntityId, SingletonEntity, ViewContext, ViewHandle};
 use super::Workspace;
 use crate::app_state::ClaudeChatPaneSnapshot;
 use crate::appearance::Appearance;
-use crate::pane_group::{AnyPaneContent, ClaudeChatPane, Direction, PaneGroup, PaneId};
+use crate::native_chat::ChatWorkspace;
+use crate::pane_group::{
+    AnyPaneContent, ArtifactsPane, ClaudeChatPane, Direction, PaneGroup, PaneId,
+};
 use crate::terminal::cli_agent_sessions::CLIAgentSessionsModel;
 use crate::workspace::WorkspaceRegistry;
 use crate::workspace::tab_group::TabGroupId;
@@ -188,6 +192,110 @@ impl Workspace {
         }
         ctx.dispatch_global_action("workspace:save_app", ());
         ctx.notify();
+    }
+
+    /// Ends a "Novo chat" drag over a pane of the active tab: a new native chat opens there, split
+    /// on the highlighted side. Without `cwd`, it works in the folder of the target pane, else of
+    /// the focused chat, else the home folder.
+    pub(super) fn drop_new_chat(
+        &mut self,
+        cwd: Option<PathBuf>,
+        workspace: Option<ChatWorkspace>,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        let Some(target) = self.thread_split_target.take() else {
+            return;
+        };
+        let snapshot = match cwd {
+            Some(cwd) => {
+                let mut snapshot = ClaudeChatPaneSnapshot::new(cwd);
+                snapshot.workspace = workspace;
+                Some(snapshot)
+            }
+            None => self.new_chat_snapshot_beside(target.pane_id, ctx),
+        };
+        let Some(snapshot) = snapshot else {
+            return;
+        };
+        let pane: Box<dyn AnyPaneContent> = Box::new(ClaudeChatPane::new(snapshot, ctx));
+        self.split_active_tab_at(target, pane, ctx);
+    }
+
+    /// A new chat in the folder (and workspace) of the chat or terminal in `pane_id`, else of the
+    /// focused chat, else in the home folder.
+    fn new_chat_snapshot_beside(
+        &self,
+        pane_id: PaneId,
+        ctx: &AppContext,
+    ) -> Option<ClaudeChatPaneSnapshot> {
+        let group = self.active_tab_pane_group().as_ref(ctx);
+        let chat_snapshot = |pane: &ClaudeChatPane| {
+            let session = pane.session().as_ref(ctx);
+            let mut snapshot = ClaudeChatPaneSnapshot::new(session.cwd().to_path_buf());
+            snapshot.workspace = session.workspace().cloned();
+            snapshot
+        };
+        if let Some(pane) = group.downcast_pane_by_id::<ClaudeChatPane>(pane_id) {
+            return Some(chat_snapshot(pane));
+        }
+        if let Some(pwd) = group
+            .terminal_view_from_pane_id(pane_id, ctx)
+            .and_then(|view| view.as_ref(ctx).pwd_if_local(ctx))
+        {
+            return Some(ClaudeChatPaneSnapshot::new(PathBuf::from(pwd)));
+        }
+        if let Some(pane) = group.downcast_pane_by_id::<ClaudeChatPane>(group.focused_pane_id(ctx))
+        {
+            return Some(chat_snapshot(pane));
+        }
+        dirs::home_dir().map(ClaudeChatPaneSnapshot::new)
+    }
+
+    /// Ends an "Artefatos" drag over a pane of the active tab: the artifacts gallery opens there,
+    /// split on the highlighted side.
+    pub(super) fn drop_artifacts(&mut self, ctx: &mut ViewContext<Self>) {
+        let Some(target) = self.thread_split_target.take() else {
+            return;
+        };
+        let pane: Box<dyn AnyPaneContent> = Box::new(ArtifactsPane::new(None, ctx));
+        self.split_active_tab_at(target, pane, ctx);
+    }
+
+    fn split_active_tab_at(
+        &mut self,
+        target: PaneDropTarget,
+        pane: Box<dyn AnyPaneContent>,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        self.active_tab_pane_group().update(ctx, |group, ctx| {
+            group.add_pane_sibling(target.pane_id, target.direction, pane, true, ctx);
+        });
+        ctx.dispatch_global_action("workspace:save_app", ());
+        ctx.notify();
+    }
+
+    /// `PICOLAS_DROP_INTO_SPLIT=chat|artifacts` drops "Novo chat" or "Artefatos" on the right
+    /// half of the focused pane, the way a drag from the Threads panel would. Debug builds only.
+    pub(super) fn run_dev_split_drop(&mut self, ctx: &mut ViewContext<Self>) {
+        if !cfg!(debug_assertions) {
+            return;
+        }
+        let Ok(what) = std::env::var("PICOLAS_DROP_INTO_SPLIT") else {
+            return;
+        };
+        let pane_id = self
+            .active_tab_pane_group()
+            .as_ref(ctx)
+            .focused_pane_id(ctx);
+        self.thread_split_target = Some(PaneDropTarget {
+            pane_id,
+            direction: Direction::Right,
+            preview: RectF::default(),
+        });
+        match what.as_str() {
+            "artifacts" => self.drop_artifacts(ctx),
+            _ => self.drop_new_chat(None, None, ctx),
+        }
     }
 
     /// Closes the pane showing `terminal_view_id` in any window. Its process is shut down first,

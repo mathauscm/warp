@@ -115,7 +115,10 @@ fn folds_a_finished_turn_except_the_final_answer() {
     let group = group(&rows[1]);
     assert_eq!(group.id, "work:u");
     assert_eq!(group.items, vec![1, 2, 3, 4, 5, 6]);
-    assert_eq!(group.summary, "Trabalhou por 1m 3s");
+    assert_eq!(
+        group.summary,
+        "1m 3s · 1 comando · 1 arquivo editado · 2 arquivos lidos"
+    );
     assert_eq!(group.duration_ms, Some(63_000));
     assert!(group.collapsed_by_default);
     assert!(!group.is_live);
@@ -176,7 +179,7 @@ fn shows_a_live_group_while_working() {
     let rows = build_rows(&finished, false, at(500));
     let folded = group(&rows[3]);
     assert_eq!(folded.id, "work:u2");
-    assert_eq!(folded.summary, "Trabalhou por 20s");
+    assert_eq!(folded.summary, "20s · 2 comandos");
     assert_eq!(rows[4], Row::AssistantProse { index: 7 });
 }
 
@@ -267,7 +270,7 @@ fn leaves_simple_answers_alone_and_pins_compaction_notices() {
     let folded = group(&rows[1]);
     assert_eq!(folded.items, vec![1, 3, 4]);
     // Without a duration on the turn end, it comes from the timestamps.
-    assert_eq!(folded.summary, "Trabalhou por 30s");
+    assert_eq!(folded.summary, "30s · 1 comando · 1 arquivo lido");
     assert_eq!(rows[2], Row::Notice { index: 2 });
     assert_eq!(rows[3], Row::AssistantProse { index: 5 });
 }
@@ -297,7 +300,7 @@ fn starts_a_turn_after_a_turn_end_without_a_prompt() {
     let group = group(&rows[2]);
     assert_eq!(group.id, "work:n");
     assert_eq!(group.items, vec![3, 4]);
-    assert_eq!(group.summary, "Trabalhou por 4s");
+    assert_eq!(group.summary, "4s · 1 comando");
     assert_eq!(rows[3], Row::AssistantProse { index: 5 });
 }
 
@@ -359,6 +362,54 @@ fn summary(items: &[TimelineItem]) -> String {
         })
         .collect();
     summarize_tools(&tools)
+}
+
+#[test]
+fn work_meta_line_counts_what_the_turn_did() {
+    let tools = |items: &[TimelineItem]| -> Vec<ToolCall> {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                TimelineItem::Tool(tool) => Some(tool.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let line = |duration_ms: Option<u64>, items: &[TimelineItem]| {
+        let tools = tools(items);
+        work_meta_line(duration_ms, &tools.iter().collect::<Vec<_>>())
+    };
+    assert_eq!(
+        line(
+            Some(10_000),
+            &[read("1", "/a"), bash("2", "ls"), bash("3", "pwd")]
+        ),
+        "10s · 2 comandos · 1 arquivo lido"
+    );
+    assert_eq!(
+        line(
+            Some(95_000),
+            &[
+                tool("1", "Edit", json!({"file_path": "/a"})),
+                tool("2", "Edit", json!({"file_path": "/a"})),
+                tool("3", "Write", json!({"file_path": "/b"})),
+                tool("4", "WebFetch", json!({"url": "https://x"})),
+                tool("5", "Grep", json!({"pattern": "x"})),
+                read("6", "/c"),
+                tool("7", "TodoWrite", json!({})),
+            ]
+        ),
+        "1m 35s · 2 arquivos editados · 1 arquivo lido · 1 pesquisa · 2 outras ações"
+    );
+    assert_eq!(
+        line(
+            None,
+            &[tool("1", "mcp__claude_ai_Gmail__search_threads", json!({}))]
+        ),
+        "Gmail"
+    );
+    assert_eq!(line(Some(4_000), &[]), "Trabalhou por 4s");
+    assert_eq!(line(None, &[]), "Trabalhou");
 }
 
 #[test]
@@ -681,7 +732,7 @@ fn builds_rows_for_a_loaded_transcript() {
     );
     // The turn that only asked a question shows its answer instead of a group.
     assert_eq!(groups.len(), 5);
-    assert_eq!(groups[0].summary, "Trabalhou por 5s");
+    assert_eq!(groups[0].summary, "5s · 1 comando");
     let answered: Vec<Vec<QuestionAnswer>> = rows
         .iter()
         .filter_map(|row| match row {
@@ -956,4 +1007,146 @@ fn unfinished_or_failed_calls_show_no_images() {
     let mut failed = finished("Write", json!({"file_path": "/tmp/a.png"}), 0);
     failed.status = ToolStatus::Failed;
     assert!(tool_images(&failed, None).is_empty());
+}
+
+fn form_question(
+    question: &str,
+    options: &[&str],
+    multi_select: bool,
+) -> crate::timeline::Question {
+    crate::timeline::Question {
+        question: question.to_owned(),
+        header: None,
+        multi_select,
+        options: options
+            .iter()
+            .map(|label| crate::timeline::QuestionOption {
+                label: (*label).to_owned(),
+                description: None,
+            })
+            .collect(),
+    }
+}
+
+fn pairs(answers: &[(&str, &str)]) -> Vec<(String, String)> {
+    answers
+        .iter()
+        .map(|(question, answer)| ((*question).to_owned(), (*answer).to_owned()))
+        .collect()
+}
+
+#[test]
+fn typed_text_answers_a_single_question() {
+    let questions = [form_question("Qual cor?", &["Azul", "Verde"], false)];
+    assert_eq!(
+        form_question_answers(&questions, &[vec![]], 0, "  Roxo, por favor  "),
+        Ok(pairs(&[("Qual cor?", "Roxo, por favor")]))
+    );
+    assert_eq!(
+        form_question_answers(&questions, &[vec![1]], 0, ""),
+        Ok(pairs(&[("Qual cor?", "Verde")]))
+    );
+    assert_eq!(
+        form_question_answers(&questions, &[vec![]], 0, "   "),
+        Err(0)
+    );
+}
+
+#[test]
+fn picked_options_and_typed_text_go_together() {
+    let questions = [form_question(
+        "Quais telas?",
+        &["Capa", "Descrição", "Preço"],
+        true,
+    )];
+    assert_eq!(
+        form_question_answers(&questions, &[vec![0, 2]], 0, "e o rodapé"),
+        Ok(pairs(&[("Quais telas?", "Capa, Preço, Outro: e o rodapé")]))
+    );
+    let single = [form_question("Qual cor?", &["Azul"], false)];
+    assert_eq!(
+        form_question_answers(&single, &[vec![0]], 0, "mais escuro"),
+        Ok(pairs(&[("Qual cor?", "Azul, Outro: mais escuro")]))
+    );
+}
+
+#[test]
+fn typed_text_answers_the_questions_left_without_a_pick() {
+    let questions = [
+        form_question("Banco?", &["Postgres", "SQLite"], false),
+        form_question("Framework?", &["Axum", "Actix"], false),
+        form_question("Deploy?", &["Fly", "AWS"], false),
+    ];
+    assert_eq!(
+        form_question_answers(&questions, &[vec![0], vec![], vec![1]], 2, "Tanto faz"),
+        Ok(pairs(&[
+            ("Banco?", "Postgres"),
+            ("Framework?", "Tanto faz"),
+            ("Deploy?", "AWS"),
+        ]))
+    );
+    assert_eq!(
+        form_question_answers(&questions, &[vec![], vec![], vec![]], 0, "Decida você"),
+        Ok(pairs(&[
+            ("Banco?", "Decida você"),
+            ("Framework?", "Decida você"),
+            ("Deploy?", "Decida você"),
+        ]))
+    );
+}
+
+#[test]
+fn typed_text_joins_the_active_question_when_all_have_picks() {
+    let questions = [
+        form_question("Banco?", &["Postgres", "SQLite"], false),
+        form_question("Framework?", &["Axum", "Actix"], false),
+    ];
+    assert_eq!(
+        form_question_answers(&questions, &[vec![1], vec![0]], 1, "com tracing"),
+        Ok(pairs(&[
+            ("Banco?", "SQLite"),
+            ("Framework?", "Axum, Outro: com tracing"),
+        ]))
+    );
+    assert_eq!(
+        form_question_answers(&questions, &[vec![1], vec![0]], 7, "x"),
+        Ok(pairs(&[
+            ("Banco?", "SQLite"),
+            ("Framework?", "Axum, Outro: x")
+        ]))
+    );
+}
+
+#[test]
+fn without_typed_text_every_question_needs_a_pick() {
+    let questions = [
+        form_question("Banco?", &["Postgres"], false),
+        form_question("Framework?", &["Axum"], false),
+    ];
+    assert_eq!(
+        form_question_answers(&questions, &[vec![0], vec![]], 0, ""),
+        Err(1)
+    );
+    assert_eq!(form_question_answers(&questions, &[], 0, ""), Err(0));
+}
+
+#[test]
+fn form_answers_build_the_cli_reply() {
+    let input = json!({
+        "questions": [{
+            "question": "Qual cor?",
+            "header": "Cor",
+            "multiSelect": false,
+            "options": [{ "label": "Azul" }, { "label": "Verde" }],
+        }],
+    });
+    let questions = [form_question("Qual cor?", &["Azul", "Verde"], false)];
+    let answers = form_question_answers(&questions, &[vec![]], 0, "Roxo").unwrap();
+    let reply = crate::protocol::question_answers(&input, &answers, Some("toolu_1"));
+    assert_eq!(reply["behavior"], "allow");
+    assert_eq!(
+        reply["updatedInput"]["answers"],
+        json!({ "Qual cor?": "Roxo" })
+    );
+    assert_eq!(reply["updatedInput"]["questions"], input["questions"]);
 }

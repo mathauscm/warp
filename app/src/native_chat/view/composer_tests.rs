@@ -284,15 +284,6 @@ fn permission_previews_and_suggestion_labels() {
         })),
         "Sempre permitir example.edu"
     );
-    assert_eq!(
-        question_answer(&["Red", "Blue"], ""),
-        Some("Red, Blue".to_owned())
-    );
-    assert_eq!(
-        question_answer(&["Red"], " Green "),
-        Some("Green".to_owned())
-    );
-    assert_eq!(question_answer(&[], ""), None);
 }
 
 #[test]

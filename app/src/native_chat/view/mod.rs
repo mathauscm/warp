@@ -299,8 +299,10 @@ impl ClaudeChatView {
                     .update(ctx, |composer, ctx| composer.add_mention(text, ctx));
             }
             TranscriptEvent::OpenArtifact(artifact_id) => {
-                ctx.dispatch_typed_action_deferred(WorkspaceAction::OpenArtifacts {
-                    artifact_id: Some(artifact_id.clone()),
+                // Focusing this chat first makes the viewer open beside it.
+                ctx.emit(ClaudeChatViewEvent::Pane(PaneEvent::FocusSelf));
+                ctx.dispatch_typed_action_deferred(WorkspaceAction::OpenArtifactBesideChat {
+                    artifact_id: artifact_id.clone(),
                 });
             }
             TranscriptEvent::OpenFile(path) => {

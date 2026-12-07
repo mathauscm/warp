@@ -227,6 +227,19 @@ pub fn take_dev_open_artifacts_action() -> Option<crate::workspace::WorkspaceAct
     })
 }
 
+/// `PICOLAS_OPEN_ARTIFACT_BESIDE_CHAT=<id>` opens that artifact the way its card in a chat does,
+/// beside the focused chat. Debug builds only.
+pub fn take_dev_open_artifact_beside_chat_action() -> Option<crate::workspace::WorkspaceAction> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static TAKEN: AtomicBool = AtomicBool::new(false);
+    if !cfg!(debug_assertions) || TAKEN.swap(true, Ordering::Relaxed) {
+        return None;
+    }
+    let artifact_id = std::env::var("PICOLAS_OPEN_ARTIFACT_BESIDE_CHAT").ok()?;
+    Some(crate::workspace::WorkspaceAction::OpenArtifactBesideChat { artifact_id })
+}
+
 #[cfg(test)]
 #[path = "mod_tests.rs"]
 mod tests;

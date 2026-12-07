@@ -909,8 +909,8 @@ pub enum WorkspaceAction {
     OpenProjectInNewWindow {
         path: PathBuf,
     },
-    /// A Claude thread is being dragged from the Threads panel; highlights the
-    /// pane of the active tab it would split.
+    /// A Claude thread, "Novo chat" or "Artefatos" is being dragged from the Threads panel;
+    /// highlights the pane of the active tab it would split.
     DragClaudeThread {
         position: RectF,
     },
@@ -920,6 +920,22 @@ pub enum WorkspaceAction {
     DropClaudeThread {
         session_id: String,
         cwd: PathBuf,
+    },
+    /// "Novo chat", or a project's or workspace's new thread button, dragged from the Threads panel
+    /// was dropped: over a pane of the active tab, a new native chat opens split there. Without
+    /// `cwd`, it works in the folder of the pane it lands beside, else of the focused chat, else
+    /// the home folder.
+    DropNewClaudeChat {
+        cwd: Option<PathBuf>,
+        workspace: Option<crate::native_chat::ChatWorkspace>,
+    },
+    /// "Artefatos" dragged from the Threads panel was dropped: over a pane of the active tab, the
+    /// artifacts gallery opens split there.
+    DropArtifacts,
+    /// Opens an artifact in the artifacts pane of the active tab, else in a new one split to the
+    /// right of the focused chat (else in the artifacts tab).
+    OpenArtifactBesideChat {
+        artifact_id: String,
     },
     /// Closes the pane running a Claude thread that is being deleted, in whichever window holds it.
     CloseClaudeThreadPane {
@@ -1209,6 +1225,9 @@ impl WorkspaceAction {
             | OpenProjectInNewWindow { .. }
             | DragClaudeThread { .. }
             | DropClaudeThread { .. }
+            | DropNewClaudeChat { .. }
+            | DropArtifacts
+            | OpenArtifactBesideChat { .. }
             | CloseClaudeThreadPane { .. }
             | CloseClaudeChat { .. }
             | OpenFileInSplitPane { .. }

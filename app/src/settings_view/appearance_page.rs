@@ -68,7 +68,7 @@ use crate::settings::{
     FontSettings, FontSettingsChangedEvent, GPUSettings, InputBoxType, InputModeSettings,
     InputModeState, InputSettings, InputSettingsChangedEvent, MonospaceFontName, PaneSettings,
     ShouldDimInactivePanes, ShowChatUsageInTitleBar, ThemeSettings, UseSystemTheme, UseThinStrokes,
-    VoiceInputEnabled, active_theme_kind, respect_system_theme,
+    VoiceInputDevice, VoiceInputEnabled, active_theme_kind, respect_system_theme,
 };
 use crate::terminal::block_list_viewport::InputMode;
 use crate::terminal::blockgrid_element::BlockGridElement;
@@ -570,6 +570,8 @@ pub enum AppearancePageAction {
     SetClaudeChatFontSize(ClaudeChatFontSize),
     SetStartupScreen(StartupScreen),
     ToggleVoiceInput,
+    /// An empty name follows the system default input.
+    SetVoiceInputDevice(String),
     ToggleChatUsageInTitleBar,
     ToggleLeftPanelVisibility,
     ToggleToolsPanelProjectExplorer,
@@ -617,6 +619,7 @@ pub struct AppearanceSettingsPageView {
     claude_chat_accent_dropdown: ViewHandle<Dropdown<AppearancePageAction>>,
     claude_chat_font_dropdown: ViewHandle<Dropdown<AppearancePageAction>>,
     claude_chat_font_size_dropdown: ViewHandle<Dropdown<AppearancePageAction>>,
+    voice_input_device_dropdown: ViewHandle<Dropdown<AppearancePageAction>>,
     startup_screen_dropdown: ViewHandle<Dropdown<AppearancePageAction>>,
     input_type_radio_state: RadioButtonStateHandle,
     app_icon_dropdown: ViewHandle<Dropdown<AppearancePageAction>>,
@@ -751,6 +754,11 @@ impl TypedActionView for AppearanceSettingsPageView {
                     }
                 });
                 ctx.notify();
+            }
+            SetVoiceInputDevice(name) => {
+                AISettings::handle(ctx).update(ctx, |settings, ctx| {
+                    report_if_error!(settings.voice_input_device.set_value(name.clone(), ctx));
+                });
             }
             ToggleLeftPanelVisibility => self.toggle_left_panel_visibility(ctx),
             ToggleToolsPanelProjectExplorer => {
@@ -1470,6 +1478,11 @@ impl AppearanceSettingsPageView {
                 ),
                 ctx,
             ),
+            voice_input_device_dropdown: ctx.add_typed_action_view(|ctx| {
+                let mut dropdown = Dropdown::new(ctx);
+                Self::fill_voice_input_device_dropdown(&mut dropdown, ctx);
+                dropdown
+            }),
             startup_screen_dropdown: Self::build_claude_dropdown(
                 StartupScreen::ALL.map(|screen| {
                     (
@@ -1532,6 +1545,7 @@ impl AppearanceSettingsPageView {
                 .is_supported_on_current_platform()
         {
             claude_chat_widgets.push(Box::new(ClaudeChatVoiceInputWidget::default()));
+            claude_chat_widgets.push(Box::new(ClaudeChatAudioInputWidget));
         }
         categories.push(Category::new("Chat do Claude", claude_chat_widgets));
 
@@ -2811,6 +2825,41 @@ impl AppearanceSettingsPageView {
         })
     }
 
+    /// Lists the connected audio inputs, plus the chosen one while it is disconnected.
+    fn fill_voice_input_device_dropdown(
+        dropdown: &mut Dropdown<AppearancePageAction>,
+        ctx: &mut ViewContext<Dropdown<AppearancePageAction>>,
+    ) {
+        let chosen = AISettings::as_ref(ctx)
+            .voice_input_device_name()
+            .map(str::to_owned);
+        #[cfg(feature = "voice_input")]
+        let connected = voice_input::input_device_names();
+        #[cfg(not(feature = "voice_input"))]
+        let connected: Vec<String> = Vec::new();
+        let mut items = vec![DropdownItem::new(
+            "Padrão do sistema",
+            AppearancePageAction::SetVoiceInputDevice(String::new()),
+        )];
+        if let Some(chosen) = chosen.as_ref().filter(|chosen| !connected.contains(chosen)) {
+            items.push(DropdownItem::new(
+                format!("{chosen} (desconectado)"),
+                AppearancePageAction::SetVoiceInputDevice(chosen.clone()),
+            ));
+        }
+        items.extend(connected.into_iter().map(|name| {
+            DropdownItem::new(
+                name.clone(),
+                AppearancePageAction::SetVoiceInputDevice(name),
+            )
+        }));
+        dropdown.set_items(items, ctx);
+        dropdown.set_selected_by_action(
+            AppearancePageAction::SetVoiceInputDevice(chosen.unwrap_or_default()),
+            ctx,
+        );
+    }
+
     fn sync_claude_dropdowns(&mut self, ctx: &mut ViewContext<Self>) {
         let settings = ThemeSettings::as_ref(ctx);
         let theme = *settings.claude_theme;
@@ -3550,6 +3599,41 @@ impl SettingsWidget for ClaudeChatVoiceInputWidget {
                  Warp e a IA do Warp ligada."
                     .into(),
             ),
+        )
+    }
+}
+
+struct ClaudeChatAudioInputWidget;
+
+impl SettingsWidget for ClaudeChatAudioInputWidget {
+    type View = AppearanceSettingsPageView;
+
+    fn search_terms(&self) -> &str {
+        "claude chat entrada de áudio audio input microfone microphone headset fone dispositivo \
+         device ditado dictation voz voice"
+    }
+
+    fn render(
+        &self,
+        view: &Self::View,
+        appearance: &Appearance,
+        app: &AppContext,
+    ) -> Box<dyn Element> {
+        render_dropdown_item(
+            appearance,
+            "Entrada de áudio",
+            Some(
+                "Microfone do ditado. \"Padrão do sistema\" segue a entrada escolhida no sistema.",
+            ),
+            None,
+            LocalOnlyIconState::for_setting(
+                VoiceInputDevice::storage_key(),
+                VoiceInputDevice::sync_to_cloud(),
+                &mut view.local_only_icon_tooltip_states.borrow_mut(),
+                app,
+            ),
+            None,
+            &view.voice_input_device_dropdown,
         )
     }
 }
@@ -6023,6 +6107,9 @@ impl SettingsPageMeta for AppearanceSettingsPageView {
     }
 
     fn on_page_selected(&mut self, _: bool, ctx: &mut ViewContext<Self>) {
+        // Headsets come and go, so the list is read again each time the page opens.
+        self.voice_input_device_dropdown
+            .update(ctx, Self::fill_voice_input_device_dropdown);
         ctx.notify();
     }
 

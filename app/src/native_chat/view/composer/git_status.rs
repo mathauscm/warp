@@ -1,4 +1,4 @@
-//! The git branch and uncommitted changes of the chat's folder, shown in the composer's footer.
+//! The git branch and uncommitted changes of the chat's folder, shown in the composer's bar.
 
 use std::path::{Path, PathBuf};
 
@@ -80,7 +80,7 @@ pub fn diff_parts(lines_added: u32, lines_removed: u32) -> (Option<String>, Opti
     )
 }
 
-/// `1234` as `1.2k`, so a big diff keeps the footer short.
+/// `1234` as `1.2k`, so a big diff keeps the bar short.
 fn compact(count: u32) -> String {
     if count < 1000 {
         count.to_string()

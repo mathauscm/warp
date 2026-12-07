@@ -1,3 +1,6 @@
+mod audio;
+
+use std::fmt;
 use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
@@ -5,7 +8,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use base64::Engine;
 use cpal::traits::{DeviceTrait, HostTrait};
-use cpal::{Sample, StreamConfig};
+use cpal::{FromSample, Sample, SampleFormat, SizedSample, StreamConfig, SupportedStreamConfig};
 use futures::channel::oneshot;
 use parking_lot::Mutex;
 use rubato::{
@@ -18,11 +21,13 @@ use warpui_core::event::KeyState;
 use warpui_core::platform::MicrophoneAccessState;
 use warpui_core::{Entity, ModelContext, SingletonEntity};
 
-const DEFAULT_CHUNK_SIZE: u32 = 512;
-// We only support mono for now.
-const NUM_CHANNELS: u16 = 1;
+use audio::ChunkBuffer;
+
+/// Mono samples per resampler pass, independent of the device's callback size.
+const CHUNK_SIZE: usize = 1024;
+const SINC_LEN: usize = 256;
 // Voice input is typically sampled at 16000Hz (and required by Wispr)
-const TARGET_SAMPLE_RATE: f32 = 16000.0;
+const TARGET_SAMPLE_RATE: u32 = 16_000;
 const STREAM_TIMEOUT: Duration = Duration::from_secs(60 * 6);
 
 /// Surface-independent voice-input lifecycle state.
@@ -104,6 +109,8 @@ pub struct VoiceInput {
     pub should_suppress_new_feature_popup: bool,
     voice_session_start: Option<instant::Instant>,
     wav_conversion_handle: Option<SpawnedFutureHandle>,
+    /// The input device to record from, by name; `None` follows the system default.
+    preferred_input_device: Option<String>,
 }
 
 #[derive(Default)]
@@ -113,10 +120,8 @@ pub enum VoiceInputState {
 
     Listening {
         stream: cpal::Stream,
-        chunk_size: usize,
         enabled_from: VoiceInputToggledFrom,
-        resampler: Arc<Mutex<SincFixedIn<f32>>>,
-        resampled: Arc<Mutex<Vec<f32>>>,
+        recording: Arc<Recording>,
         /// Channel to send the result when recording stops.
         result_tx: Option<oneshot::Sender<VoiceSessionResult>>,
     },
@@ -176,9 +181,257 @@ pub enum StartListeningError {
     /// Microphone access was denied or restricted.
     #[error("Microphone access denied")]
     AccessDenied,
-    /// Other error (e.g., no input device, failed to create stream).
+    /// Other error (e.g., no input device, failed to create stream). An unusable input device
+    /// is an [`InputDeviceError`].
     #[error(transparent)]
     Other(#[from] anyhow::Error),
+}
+
+/// The audio input device could not be found or recorded from.
+#[derive(Debug)]
+pub struct InputDeviceError {
+    /// The device's name; `None` when no input device was found.
+    pub device: Option<String>,
+    pub reason: String,
+}
+
+// The device name is left out: it often carries the owner's name, and this error may be reported.
+impl fmt::Display for InputDeviceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.device {
+            Some(_) => write!(
+                f,
+                "Could not record from the audio input device: {}",
+                self.reason
+            ),
+            None => write!(f, "No audio input device found: {}", self.reason),
+        }
+    }
+}
+
+impl std::error::Error for InputDeviceError {}
+
+impl From<InputDeviceError> for StartListeningError {
+    fn from(error: InputDeviceError) -> Self {
+        StartListeningError::Other(anyhow::Error::new(error))
+    }
+}
+
+/// Names of the audio input devices currently available.
+pub fn input_device_names() -> Vec<String> {
+    let host = cpal::default_host();
+    let devices = match host.input_devices() {
+        Ok(devices) => devices,
+        Err(e) => {
+            log::warn!("Failed to list audio input devices: {e}");
+            return Vec::new();
+        }
+    };
+    let mut names: Vec<String> = Vec::new();
+    for name in devices.filter_map(|device| device_name(&device)) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+fn device_name(device: &cpal::Device) -> Option<String> {
+    device
+        .description()
+        .ok()
+        .map(|description| description.name().to_owned())
+}
+
+/// The preferred input device when it is connected, else the system default at this moment.
+fn select_input_device(
+    preferred: Option<&str>,
+) -> Result<(cpal::Device, String), InputDeviceError> {
+    let host = cpal::default_host();
+    if let Some(preferred) = preferred {
+        let found = host.input_devices().ok().and_then(|mut devices| {
+            devices.find(|device| device_name(device).as_deref() == Some(preferred))
+        });
+        if let Some(device) = found {
+            return Ok((device, preferred.to_owned()));
+        }
+        log::warn!("Audio input \"{preferred}\" is not connected; using the system default input");
+    }
+    let device = host
+        .default_input_device()
+        .ok_or_else(|| InputDeviceError {
+            device: None,
+            reason: "the system has no default input device".to_owned(),
+        })?;
+    let name = device_name(&device).unwrap_or_else(|| "?".to_owned());
+    Ok((device, name))
+}
+
+/// The device's own input format, else the best one it lists.
+fn input_config(device: &cpal::Device) -> Result<SupportedStreamConfig, anyhow::Error> {
+    let default_error = match device.default_input_config() {
+        Ok(config) => return Ok(config),
+        Err(e) => e,
+    };
+    log::warn!("No default input format ({default_error}); picking one of the supported formats");
+    device
+        .supported_input_configs()
+        .context("Failed to list the supported input formats")?
+        .max_by_key(|range| {
+            let is_float = matches!(range.sample_format(), SampleFormat::F32);
+            (is_float, range.max_sample_rate() >= TARGET_SAMPLE_RATE)
+        })
+        .map(|range| {
+            let rate = 48_000.clamp(range.min_sample_rate(), range.max_sample_rate());
+            range.with_sample_rate(rate)
+        })
+        .ok_or_else(|| anyhow::Error::new(default_error).context("No supported input format"))
+}
+
+/// Opens an input stream in the device's sample format, sending each callback's samples as mono
+/// `f32`.
+fn build_input_stream(
+    device: &cpal::Device,
+    config: &SupportedStreamConfig,
+    frames: async_channel::Sender<Vec<f32>>,
+) -> Result<cpal::Stream, cpal::Error> {
+    // Callback sizes vary by device and backend; `ChunkBuffer` evens them out, so the backend's
+    // default size is fine and avoids sizes Bluetooth devices reject.
+    let stream_config = StreamConfig {
+        buffer_size: cpal::BufferSize::Default,
+        ..config.config()
+    };
+    match config.sample_format() {
+        SampleFormat::I16 => build_typed_input_stream::<i16>(device, stream_config, frames),
+        SampleFormat::U16 => build_typed_input_stream::<u16>(device, stream_config, frames),
+        SampleFormat::I32 => build_typed_input_stream::<i32>(device, stream_config, frames),
+        SampleFormat::F64 => build_typed_input_stream::<f64>(device, stream_config, frames),
+        // Other formats are rare, and backends such as CoreAudio convert to `f32` themselves.
+        _ => build_typed_input_stream::<f32>(device, stream_config, frames),
+    }
+}
+
+fn build_typed_input_stream<T>(
+    device: &cpal::Device,
+    config: StreamConfig,
+    frames: async_channel::Sender<Vec<f32>>,
+) -> Result<cpal::Stream, cpal::Error>
+where
+    T: SizedSample,
+    f32: FromSample<T>,
+{
+    let channels = config.channels as usize;
+    // Some audio backends (notably ALSA on Linux) fire this error callback
+    // repeatedly in a tight loop when the input device wedges - e.g.
+    // `alsa::poll()` returning POLLERR after a device disconnect. Logging at
+    // error level on every invocation floods Sentry with millions of
+    // identical events, so only report the first error per session at error
+    // level and downgrade the rest to debug.
+    let mut has_logged_stream_error = false;
+    device.build_input_stream::<T, _, _>(
+        config,
+        move |data: &[T], _: &cpal::InputCallbackInfo| {
+            let samples: Vec<f32> = data
+                .iter()
+                .map(|&sample| f32::from_sample_(sample))
+                .collect();
+            let _ = frames.try_send(audio::downmix(&samples, channels));
+        },
+        move |err| {
+            if has_logged_stream_error {
+                log::debug!("Error in voice input stream (suppressed repeat): {err}");
+            } else {
+                has_logged_stream_error = true;
+                report_error!(anyhow::Error::new(err).context("Error in voice input stream"));
+            }
+        },
+        Some(STREAM_TIMEOUT),
+    )
+}
+
+/// The audio of a session: mono samples waiting for the resampler, and the 16 kHz result.
+pub struct Recording {
+    pending: Mutex<ChunkBuffer>,
+    resampling: Mutex<Resampling>,
+}
+
+struct Resampling {
+    resampler: SincFixedIn<f32>,
+    /// Output rate over input rate.
+    ratio: f64,
+    output: Vec<f32>,
+}
+
+impl Recording {
+    fn new(input_sample_rate: u32) -> Result<Self, anyhow::Error> {
+        let ratio = TARGET_SAMPLE_RATE as f64 / input_sample_rate as f64;
+        let resampler = SincFixedIn::new(
+            ratio,
+            2.0,
+            SincInterpolationParameters {
+                sinc_len: SINC_LEN,
+                f_cutoff: 0.95,
+                interpolation: SincInterpolationType::Linear,
+                oversampling_factor: 128,
+                window: WindowFunction::BlackmanHarris2,
+            },
+            CHUNK_SIZE,
+            1,
+        )
+        .map_err(|e| anyhow::anyhow!("Resampler construction failed: {e}"))?;
+        Ok(Self {
+            pending: Mutex::new(ChunkBuffer::new(CHUNK_SIZE)),
+            resampling: Mutex::new(Resampling {
+                resampler,
+                ratio,
+                output: Vec::new(),
+            }),
+        })
+    }
+
+    /// Queues mono samples, in the order the device delivered them.
+    fn push(&self, samples: &[f32]) {
+        self.pending.lock().push(samples);
+    }
+
+    /// Resamples every full chunk queued so far. Holding the resampler for the whole drain keeps
+    /// chunks in order whichever task runs first.
+    fn resample_ready(&self) -> Result<(), anyhow::Error> {
+        let mut resampling = self.resampling.lock();
+        loop {
+            let chunk = self.pending.lock().next_chunk();
+            let Some(chunk) = chunk else {
+                return Ok(());
+            };
+            resampling.process(&chunk, None)?;
+        }
+    }
+
+    /// Resamples what is left and hands over the 16 kHz audio.
+    fn finish(&self) -> Result<Vec<f32>, anyhow::Error> {
+        self.resample_ready()?;
+        let mut resampling = self.resampling.lock();
+        let remainder = self.pending.lock().take_remainder();
+        if let Some((chunk, real)) = remainder {
+            resampling.process(&chunk, Some(real))?;
+        }
+        Ok(std::mem::take(&mut resampling.output))
+    }
+}
+
+impl Resampling {
+    /// `real` is how many samples of a zero-padded last chunk are audio.
+    fn process(&mut self, chunk: &[f32], real: Option<usize>) -> Result<(), anyhow::Error> {
+        let resampled = self.resampler.process(&[chunk], None)?;
+        let Some(resampled) = resampled.into_iter().next() else {
+            return Ok(());
+        };
+        let keep = real.map_or(resampled.len(), |real| {
+            audio::resampled_len(real, self.ratio).min(resampled.len())
+        });
+        self.output.extend_from_slice(&resampled[..keep]);
+        Ok(())
+    }
 }
 
 impl VoiceInput {
@@ -188,6 +441,7 @@ impl VoiceInput {
             should_suppress_new_feature_popup: false,
             voice_session_start: None,
             wav_conversion_handle: None,
+            preferred_input_device: None,
         }
     }
 
@@ -208,6 +462,12 @@ impl VoiceInput {
         &self.state
     }
 
+    /// Sets the input device later sessions record from, by name; `None` (or a device that is
+    /// not connected) follows the system default.
+    pub fn set_preferred_input_device(&mut self, device: Option<String>) {
+        self.preferred_input_device = device;
+    }
+
     /// Starts listening for voice input and returns a session that will receive the result.
     ///
     /// The returned `VoiceSession` can be awaited to receive the audio data when recording
@@ -223,23 +483,16 @@ impl VoiceInput {
         }
 
         log::debug!("Enabling voice input");
-        let (audio_frame_tx, audio_frame_rx) = async_channel::unbounded();
-        let _ = ctx.spawn_stream_local(audio_frame_rx.clone(), Self::on_audio_frame, |_, _| {
-            log::debug!("Stream done");
-        });
-
-        let host = cpal::default_host();
-        let Some(input_device) = host.default_input_device() else {
-            return Err(anyhow::anyhow!("No default input device found").into());
+        let (device, device_name) = select_input_device(self.preferred_input_device.as_deref())?;
+        let device_error = |reason: String| InputDeviceError {
+            device: Some(device_name.clone()),
+            reason,
         };
 
-        let config = input_device
-            .default_input_config()
-            .context("Failed to get default input config")
-            .map_err(|e| {
-                report_error!(&e);
-                StartListeningError::Other(e)
-            })?;
+        let config = input_config(&device).map_err(|e| {
+            log::warn!("Audio input \"{device_name}\" has no usable format: {e:#}");
+            device_error(format!("{e:#}"))
+        })?;
 
         // Kind of annoying that we need to check this here, but cpal will actually still create an audio
         // stream of empty frames even if the user denies access on MacOS.
@@ -250,84 +503,26 @@ impl VoiceInput {
             return Err(StartListeningError::AccessDenied);
         }
 
-        // Try to use our default chunk size, but clamped to the supported range.
-        let buffer_size = match config.buffer_size() {
-            cpal::SupportedBufferSize::Range { min, max } => DEFAULT_CHUNK_SIZE.clamp(*min, *max),
-            cpal::SupportedBufferSize::Unknown => DEFAULT_CHUNK_SIZE,
-        };
-        let sample_rate = config.sample_rate() as f64;
-        let num_channels = config.channels();
-        let stream_config: StreamConfig = config.into();
+        log::info!(
+            "Voice input recording from \"{device_name}\": {} Hz, {} channel(s), {:?}",
+            config.sample_rate(),
+            config.channels(),
+            config.sample_format()
+        );
+        let recording = Arc::new(Recording::new(config.sample_rate())?);
 
-        // Set the buffer size to a fixed size so it's easier to resample.
-        let stream_config = StreamConfig {
-            buffer_size: cpal::BufferSize::Fixed(buffer_size),
-            ..stream_config
-        };
-
-        log::debug!("Stream config: {stream_config:?}");
-
-        // Set up the resampler to resample the audio to 16000Hz, which is typical for voice input.
-        let resampler = SincFixedIn::new(
-            TARGET_SAMPLE_RATE as f64 / sample_rate,
-            2.0,
-            SincInterpolationParameters {
-                interpolation: SincInterpolationType::Linear,
-                window: WindowFunction::Hann,
-                sinc_len: buffer_size as usize,
-                f_cutoff: 0.95,
-                oversampling_factor: 1,
-            },
-            buffer_size as usize,
-            NUM_CHANNELS as usize,
-        )
-        .map_err(|e| {
-            StartListeningError::Other(anyhow::anyhow!("Resampler construction failed: {e}"))
+        let (audio_frame_tx, audio_frame_rx) = async_channel::unbounded();
+        let stream = build_input_stream(&device, &config, audio_frame_tx).map_err(|e| {
+            log::warn!("Failed to open audio input \"{device_name}\": {e}");
+            device_error(e.to_string())
         })?;
-
-        // Some audio backends (notably ALSA on Linux) fire this error callback
-        // repeatedly in a tight loop when the input device wedges - e.g.
-        // `alsa::poll()` returning POLLERR after a device disconnect. Logging at
-        // error level on every invocation floods Sentry with millions of
-        // identical events, so only report the first error per session at error
-        // level and downgrade the rest to debug.
-        let mut has_logged_stream_error = false;
-        let stream = input_device
-            .build_input_stream(
-                stream_config,
-                move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                    let is_empty = data.iter().all(|&x| x == 0.0);
-                    log::debug!("Sending audio frame to resampling thread. is_empty: {is_empty}");
-
-                    // Average the channels into mono at this point.
-                    let mono_samples: Vec<f32> = data
-                        .chunks_exact(num_channels as usize)
-                        .map(|frame| frame.iter().sum::<f32>() / num_channels as f32)
-                        .collect();
-
-                    // This is blocking, but we aren't on the main thread.
-                    let _ = warpui_core::r#async::block_on(audio_frame_tx.send(mono_samples));
-                },
-                move |err| {
-                    if has_logged_stream_error {
-                        log::debug!("Error in voice input stream (suppressed repeat): {err}");
-                    } else {
-                        has_logged_stream_error = true;
-                        report_error!(
-                            anyhow::Error::new(err).context("Error in voice input stream")
-                        );
-                    }
-                },
-                Some(STREAM_TIMEOUT),
-            )
-            .map_err(|e| {
-                StartListeningError::Other(anyhow::anyhow!("Failed to build input stream: {e}"))
-            })?;
         cpal::traits::StreamTrait::play(&stream).map_err(|e| {
-            StartListeningError::Other(anyhow::anyhow!("Failed to play stream: {e}"))
+            log::warn!("Failed to start audio input \"{device_name}\": {e}");
+            device_error(e.to_string())
         })?;
-
-        log::debug!("Starting voice input stream with chunk size {buffer_size}");
+        let _ = ctx.spawn_stream_local(audio_frame_rx, Self::on_audio_frame, |_, _| {
+            log::debug!("Stream done");
+        });
 
         // Track voice session start time
         self.voice_session_start = Some(instant::Instant::now());
@@ -336,9 +531,7 @@ impl VoiceInput {
         let (result_tx, result_rx) = oneshot::channel();
 
         self.state = VoiceInputState::Listening {
-            resampler: Arc::new(Mutex::new(resampler)),
-            resampled: Arc::new(Mutex::new(vec![])),
-            chunk_size: buffer_size as usize,
+            recording,
             enabled_from: source,
             result_tx: Some(result_tx),
             // We need to keep the stream around to keep the audio flowing.
@@ -368,7 +561,7 @@ impl VoiceInput {
     pub fn stop_listening(&mut self, ctx: &mut ModelContext<Self>) -> Result<(), anyhow::Error> {
         if let VoiceInputState::Listening {
             stream,
-            resampled,
+            recording,
             result_tx,
             ..
         } = &mut self.state
@@ -389,7 +582,7 @@ impl VoiceInput {
 
             // Spawn WAV conversion and send result through channel
             self.wav_conversion_handle = Some(ctx.spawn(
-                Self::convert_to_wav(resampled.clone()),
+                Self::convert_to_wav(recording.clone()),
                 move |me, wav_result, _ctx| {
                     me.wav_conversion_handle = None;
                     if let Some(tx) = result_tx {
@@ -447,28 +640,16 @@ impl VoiceInput {
         self.state = VoiceInputState::Idle;
     }
 
-    // Enqueues a single audio frame to be processed on a background thread.
-    fn on_audio_frame(&mut self, mut input_buffer: Vec<f32>, ctx: &mut ModelContext<Self>) {
-        let VoiceInputState::Listening {
-            resampler,
-            resampled,
-            chunk_size,
-            ..
-        } = &mut self.state
-        else {
+    // Queues a single audio frame and resamples the full chunks on a background thread.
+    fn on_audio_frame(&mut self, samples: Vec<f32>, ctx: &mut ModelContext<Self>) {
+        let VoiceInputState::Listening { recording, .. } = &self.state else {
             return;
         };
-
-        if input_buffer.len() < *chunk_size {
-            input_buffer.resize(*chunk_size, 0.0); // Zero-pad if too short.
-        }
-
-        let resampler = resampler.clone();
-        let resampled = resampled.clone();
+        recording.push(&samples);
+        let recording = recording.clone();
         ctx.spawn(
             async move {
-                if let Err(e) = Self::resample_audio_frame(resampler, resampled, input_buffer).await
-                {
+                if let Err(e) = recording.resample_ready() {
                     report_error!(e.context("Failed to resample audio frame"));
                 }
             },
@@ -476,33 +657,21 @@ impl VoiceInput {
         );
     }
 
-    // Processes a single audio frame, resampling it to 16000Hz and adding it to the resampled buffer.
-    async fn resample_audio_frame(
-        resampler: Arc<Mutex<SincFixedIn<f32>>>,
-        resampled: Arc<Mutex<Vec<f32>>>,
-        input_buffer: Vec<f32>,
-    ) -> Result<(), anyhow::Error> {
-        let mut resampler = resampler.lock();
-        let mut resampled = resampled.lock();
-        resampled.extend(resampler.process(&[input_buffer], None)?[0].to_vec());
-        Ok(())
-    }
-
     // Converts the resampled audio to a WAV file and returns the base64 encoded WAV data.
     // Should be called on a background thread.
-    async fn convert_to_wav(resampled: Arc<Mutex<Vec<f32>>>) -> Result<String, anyhow::Error> {
+    async fn convert_to_wav(recording: Arc<Recording>) -> Result<String, anyhow::Error> {
         let spec = hound::WavSpec {
             channels: 1,
-            sample_rate: 16000,
+            sample_rate: TARGET_SAMPLE_RATE,
             bits_per_sample: 16,
             sample_format: hound::SampleFormat::Int,
         };
 
-        let resampled = resampled.lock();
+        let resampled = recording.finish()?;
         let mut wav_cursor = Cursor::new(Vec::with_capacity(resampled.len() * 2));
         let mut wav_writer = hound::WavWriter::new(&mut wav_cursor, spec)?;
 
-        for sample in resampled.as_slice() {
+        for sample in resampled {
             let amplitude = sample.to_sample::<i16>();
             wav_writer.write_sample(amplitude)?;
         }
