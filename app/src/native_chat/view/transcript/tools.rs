@@ -915,7 +915,17 @@ fn artifact_color(kind: ArtifactKind, style: &Style) -> ColorU {
     }
 }
 
-/// A card for the artifact a tool call created or changed, which opens it.
+/// The cards of the artifacts `tools` created or changed.
+pub(super) fn artifact_cards(cx: &RowContext, tools: &[&ToolCall]) -> Vec<Box<dyn Element>> {
+    tools
+        .iter()
+        .filter(|tool| is_artifact_tool(&tool.name))
+        .filter_map(|tool| Some(render_artifact_card(cx, tool, cx.view.artifact(&tool.id)?)))
+        .collect()
+}
+
+/// A card for the artifact a tool call created or changed, which opens it in the artifacts viewer
+/// beside the chat.
 fn render_artifact_card(cx: &RowContext, tool: &ToolCall, meta: &ArtifactMeta) -> Box<dyn Element> {
     let style = cx.style.clone();
     let key = format!("artifact:{}", tool.id);
@@ -976,22 +986,36 @@ fn render_artifact_card(cx: &RowContext, tool: &ToolCall, meta: &ArtifactMeta) -
         let palette_for_button = palette.clone();
         let ui = style.ui;
         let button_font = sizes.small_font_size;
+        let button_icon_size = sizes.small_icon_size;
         let radius = sizes.chip_radius;
         let open = open.clone();
         let button = Hoverable::new(button_mouse, move |state| {
+            let accent = palette_for_button.accent.0;
             let background = if state.is_hovered() {
-                palette_for_button.surface_hover.0
+                accent
             } else {
-                palette_for_button.surface_strong.0
+                ColorU::new(accent.r, accent.g, accent.b, 0xD9)
             };
+            let on_accent = palette_for_button.on_accent.0;
             Container::new(
-                Text::new_inline("Abrir", ui, button_font)
-                    .with_color(palette_for_button.text.0)
-                    .with_style(Properties::default().weight(Weight::Medium))
-                    .with_selectable(false)
+                Flex::row()
+                    .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                    .with_spacing(6.)
+                    .with_child(
+                        Text::new_inline("Abrir em Artefatos", ui, button_font)
+                            .with_color(on_accent)
+                            .with_style(Properties::default().weight(Weight::Medium))
+                            .with_selectable(false)
+                            .finish(),
+                    )
+                    .with_child(icon(
+                        "bundled/svg/picolas-external.svg",
+                        on_accent,
+                        button_icon_size,
+                    ))
                     .finish(),
             )
-            .with_horizontal_padding(14.)
+            .with_horizontal_padding(12.)
             .with_vertical_padding(6.)
             .with_background_color(background)
             .with_corner_radius(CornerRadius::with_all(Radius::Pixels(radius)))

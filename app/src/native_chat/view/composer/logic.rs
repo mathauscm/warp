@@ -564,15 +564,6 @@ pub fn suggestion_label(suggestion: &Value) -> String {
     }
 }
 
-/// The answer a question gets: its chosen labels joined by ", ", or the typed text.
-pub fn question_answer(labels: &[&str], typed: &str) -> Option<String> {
-    let typed = typed.trim();
-    if !typed.is_empty() {
-        return Some(typed.to_owned());
-    }
-    (!labels.is_empty()).then(|| labels.join(", "))
-}
-
 // --- artifacts ----------------------------------------------------------------------------
 
 /// The composer's placeholder while the next message asks for an artifact of `kind`.

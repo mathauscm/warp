@@ -310,10 +310,11 @@ use crate::pane_group::FilePane;
 use crate::pane_group::pane::ActionOrigin;
 use crate::pane_group::working_directories::ChatFolders;
 use crate::pane_group::{
-    self, AIFactPane, AnyPaneContent, ArtifactsPane, BrowserPane, ChildAgentOrigin, CodeDiffPane,
-    CodePane, CodeReviewPanelArg, CustomRouterEditorPane, Direction as PaneGroupDirection,
-    Direction, EnvironmentManagementPane, ExecutionProfileEditorPane, NetworkLogPane,
-    NewTerminalOptions, PaneGroup, PaneId, PanesLayout, TabBarHoverIndex, TerminalPaneId,
+    self, AIFactPane, AnyPaneContent, ArtifactsPane, BrowserPane, ChildAgentOrigin, ClaudeChatPane,
+    CodeDiffPane, CodePane, CodeReviewPanelArg, CustomRouterEditorPane,
+    Direction as PaneGroupDirection, Direction, EnvironmentManagementPane,
+    ExecutionProfileEditorPane, NetworkLogPane, NewTerminalOptions, PaneGroup, PaneId, PanesLayout,
+    TabBarHoverIndex, TerminalPaneId,
 };
 use crate::persistence::ModelEvent;
 use crate::projects::ProjectManagementModel;
@@ -3755,7 +3756,8 @@ impl Workspace {
                 move |_, _, ctx| ctx.dispatch_typed_action_deferred(action),
             );
         }
-        if let Some(action) = crate::native_chat::claude_update::take_dev_open_notifications_action()
+        if let Some(action) =
+            crate::native_chat::claude_update::take_dev_open_notifications_action()
         {
             ctx.spawn(
                 warpui::r#async::Timer::after(3 * DEV_HOOK_DELAY),
@@ -3764,6 +3766,19 @@ impl Workspace {
         }
         for action in crate::code::take_dev_open_code_actions() {
             ctx.dispatch_typed_action_deferred(action);
+        }
+        // After the chat of `PICOLAS_OPEN_CHAT` opens, so these split beside it.
+        if let Some(action) = crate::native_chat::take_dev_open_artifact_beside_chat_action() {
+            ctx.spawn(
+                warpui::r#async::Timer::after(3 * DEV_HOOK_DELAY),
+                move |_, _, ctx| ctx.dispatch_typed_action_deferred(action),
+            );
+        }
+        if cfg!(debug_assertions) && std::env::var_os("PICOLAS_DROP_INTO_SPLIT").is_some() {
+            ctx.spawn(
+                warpui::r#async::Timer::after(3 * DEV_HOOK_DELAY),
+                |me, _, ctx| me.run_dev_split_drop(ctx),
+            );
         }
 
         ws
@@ -13542,6 +13557,43 @@ impl Workspace {
         let pane = ArtifactsPane::new(artifact_id, ctx);
         let new_idx = self.tab_count();
         self.add_tab_from_existing_pane(Box::new(pane), new_idx, None, ctx);
+    }
+
+    /// Opens `artifact_id` in the artifacts pane of the active tab. Without one, opens the viewer
+    /// split to the right of the focused chat, else in the artifacts tab.
+    fn open_artifact_beside_chat(&mut self, artifact_id: String, ctx: &mut ViewContext<Self>) {
+        let active_group = self.active_tab_pane_group().clone();
+        let in_active_tab = {
+            let pane_group = active_group.as_ref(ctx);
+            pane_group
+                .visible_pane_ids()
+                .into_iter()
+                .find_map(|pane_id| {
+                    let pane = pane_group.downcast_pane_by_id::<ArtifactsPane>(pane_id)?;
+                    Some((pane_id, pane.backing_view(ctx)))
+                })
+        };
+        if let Some((pane_id, view)) = in_active_tab {
+            active_group.update(ctx, |group, ctx| group.focus_pane_by_id(pane_id, ctx));
+            view.update(ctx, |view, ctx| view.open(artifact_id, ctx));
+            return;
+        }
+        let chat_pane = {
+            let pane_group = active_group.as_ref(ctx);
+            let focused = pane_group.focused_pane_id(ctx);
+            pane_group
+                .downcast_pane_by_id::<ClaudeChatPane>(focused)
+                .map(|_| focused)
+        };
+        let Some(chat_pane) = chat_pane else {
+            self.open_artifacts(Some(artifact_id), ctx);
+            return;
+        };
+        let pane: Box<dyn AnyPaneContent> = Box::new(ArtifactsPane::new(Some(artifact_id), ctx));
+        active_group.update(ctx, |group, ctx| {
+            group.add_pane_sibling(chat_pane, Direction::Right, pane, true, ctx);
+        });
+        ctx.dispatch_global_action("workspace:save_app", ());
     }
 
     /// Focuses the browser of the active tab, opening `url` in it. Without one, opens a browser
@@ -23735,7 +23787,9 @@ impl Workspace {
         }
 
         if *general_settings.quit_on_last_window_closed {
-            context.set.insert(flags::QUIT_ON_LAST_WINDOW_CLOSED_CONTEXT_FLAG);
+            context
+                .set
+                .insert(flags::QUIT_ON_LAST_WINDOW_CLOSED_CONTEXT_FLAG);
         }
 
         if *general_settings.add_app_as_login_item {
@@ -25183,6 +25237,17 @@ impl TypedActionView for Workspace {
             DropClaudeThread { session_id, cwd } => {
                 ctx.reset_cursor();
                 self.drop_thread(session_id, cwd, ctx);
+            }
+            DropNewClaudeChat { cwd, workspace } => {
+                ctx.reset_cursor();
+                self.drop_new_chat(cwd.clone(), workspace.clone(), ctx);
+            }
+            DropArtifacts => {
+                ctx.reset_cursor();
+                self.drop_artifacts(ctx);
+            }
+            OpenArtifactBesideChat { artifact_id } => {
+                self.open_artifact_beside_chat(artifact_id.clone(), ctx);
             }
             CloseClaudeThreadPane { terminal_view_id } => {
                 self.close_thread_pane(*terminal_view_id, ctx);

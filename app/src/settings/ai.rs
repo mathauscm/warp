@@ -1410,6 +1410,18 @@ define_settings_group!(AISettings, settings: [
         toml_path: "agents.voice.voice_input_language",
         description: "Preferred spoken language for voice input transcription.",
     },
+    // Name of the audio input device dictation records from; an empty string follows the system
+    // default input. Device names are per machine, so this never syncs.
+    voice_input_device: VoiceInputDevice {
+        type: String,
+        default: String::new(),
+        supported_platforms: SupportedPlatforms::DESKTOP,
+        sync_to_cloud: SyncToCloud::Never,
+        surface: settings::SettingSurfaces::GUI,
+        private: false,
+        toml_path: "agents.voice.voice_input_device",
+        description: "Audio input device for voice input; empty follows the system default.",
+    },
     // This is not a user-visible setting - it's merely a one-time flag to track if the user has
     // explicitly interacted with voice input. We use this to determine whether we should show a toast
     // to inform the user about voice input and auto-set the keybinding.
@@ -2383,6 +2395,12 @@ impl AISettings {
     pub fn voice_input_language_code(&self) -> Option<&str> {
         let code = self.voice_input_language.as_str();
         if code.is_empty() { None } else { Some(code) }
+    }
+
+    /// The audio input device chosen for voice input, or `None` for the system default.
+    pub fn voice_input_device_name(&self) -> Option<&str> {
+        let name = self.voice_input_device.as_str();
+        if name.is_empty() { None } else { Some(name) }
     }
 
     /// Returns `true` if input autodetection is enabled.

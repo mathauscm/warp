@@ -1,7 +1,7 @@
 use settings::Setting as _;
 use voice_input::{
-    StartListeningError, VoiceInput, VoiceInputLifecycle, VoiceInputLifecycleState,
-    VoiceSessionResult,
+    InputDeviceError, StartListeningError, VoiceInput, VoiceInputLifecycle,
+    VoiceInputLifecycleState, VoiceSessionResult,
 };
 use warp_core::send_telemetry_from_ctx;
 use warp_core::ui::theme::AnsiColorIdentifier;
@@ -31,6 +31,22 @@ use crate::workspaces::user_workspaces::UserWorkspaces;
 
 const MICROPHONE_ACCESS_ERROR_ID: &str = "MICROPHONE_ACCESS_ERROR";
 const NUM_TIMES_TO_SHOW_VOICE_NEW_FEATURE_POPUP: usize = 4;
+const AUDIO_INPUT_SETTING_PATH: &str =
+    "Configurações > Aparência > Chat do Claude > Entrada de áudio";
+
+fn input_device_error_message(error: &InputDeviceError) -> String {
+    match &error.device {
+        Some(device) => format!(
+            "Não foi possível gravar do microfone “{device}” ({}). Escolha outra entrada em \
+             {AUDIO_INPUT_SETTING_PATH}.",
+            error.reason
+        ),
+        None => format!(
+            "Nenhum microfone encontrado. Conecte um microfone ou escolha a entrada em \
+             {AUDIO_INPUT_SETTING_PATH}."
+        ),
+    }
+}
 
 #[derive(Debug, Default, Clone)]
 pub(super) struct VoiceInputState {
@@ -275,9 +291,13 @@ impl EditorView {
 
                 // We allow toggling voice input from a button click even if the editor is not focused.
                 if self.focused || matches!(*source, voice_input::VoiceInputToggledFrom::Button) {
+                    let preferred_device = AISettings::as_ref(ctx)
+                        .voice_input_device_name()
+                        .map(str::to_owned);
                     // Try to start voice input and get the session
-                    let session_result = voice_input::VoiceInput::handle(ctx)
-                        .update(ctx, |voice_input, ctx| {
+                    let session_result =
+                        voice_input::VoiceInput::handle(ctx).update(ctx, |voice_input, ctx| {
+                            voice_input.set_preferred_input_device(preferred_device);
                             voice_input.start_listening(ctx, source.clone())
                         });
 
@@ -288,12 +308,25 @@ impl EditorView {
                                 StartListeningError::AccessDenied => {
                                     Self::show_microphone_access_toast(ctx);
                                 }
-                                _ => {
-                                    report_error!(
-                                        anyhow::Error::new(e)
-                                            .context("Failed to start voice input")
-                                    );
+                                StartListeningError::Other(error) => {
+                                    match error.downcast_ref::<InputDeviceError>() {
+                                        Some(device_error) => {
+                                            log::warn!("Voice input unavailable: {device_error}");
+                                            let message = input_device_error_message(device_error);
+                                            self.voice_error_toast(&message, ctx);
+                                        }
+                                        None => {
+                                            report_error!(
+                                                error.context("Failed to start voice input")
+                                            );
+                                            self.voice_error_toast(
+                                                super::VOICE_ERROR_TOAST_TEXT,
+                                                ctx,
+                                            );
+                                        }
+                                    }
                                 }
+                                StartListeningError::AlreadyRunning => {}
                             }
                             ctx.notify();
                             return false;

@@ -16,6 +16,7 @@ use base64::Engine as _;
 use claude_chat::artifacts::{ArtifactKind, kind_label_pt};
 use claude_chat::attachments::{self, AttachmentKind, FileDelivery, ListedFile};
 use claude_chat::inline::{self, DraftAttachment, DraftContent, TokenId, TokenKind};
+use claude_chat::presentation;
 use claude_chat::protocol::{OutgoingDocument, OutgoingImage};
 use claude_chat::reducer::{ConversationChange, ConversationStatus};
 use claude_chat::timeline::{PendingRequest, PendingRequestKind, TimelineItem};
@@ -32,14 +33,14 @@ use warpui::elements::{
     Border, ChildAnchor, ChildView, Clipped, ClippedScrollStateHandle, ConstrainedBox, Container,
     CrossAxisAlignment, DropShadow, Element, Flex, Hoverable, Image, MainAxisAlignment,
     MainAxisSize, MouseStateHandle, OffsetPositioning, ParentElement, PositionedElementAnchor,
-    PositionedElementOffsetBounds, SavePosition, Shrinkable, Stack, Text,
+    PositionedElementOffsetBounds, SavePosition, SizeConstraintCondition, SizeConstraintSwitch,
+    Stack, Text,
 };
 use warpui::geometry::vector::vec2f;
 use warpui::image_cache::{CacheOption, ImageType};
 use warpui::keymap::FixedBinding;
 use warpui::platform::{Cursor, FilePickerConfiguration};
-use warpui::text_layout::ClipConfig;
-use warpui::text_layout::TextBorder;
+use warpui::text_layout::{ClipConfig, TextBorder};
 use warpui::{
     AppContext, Entity, FocusContext, ModelHandle, SingletonEntity, TypedActionView, View,
     ViewContext, ViewHandle, WindowId,
@@ -99,16 +100,17 @@ const MAX_EFFORT_LEVELS: usize = 8;
 const MAX_CHIPS: usize = 16;
 const MENTION_PREVIEW_CHARS: usize = 36;
 const FILE_CHIP_MAX_NAME_WIDTH: f32 = 220.;
-const GIT_BRANCH_MAX_WIDTH: f32 = 180.;
-/// Below this width the footer's chips wrap onto more lines.
-const FOOTER_WRAP_WIDTH: f32 = 420.;
+const GIT_BRANCH_MAX_WIDTH: f32 = 140.;
 const CURSOR_WIDTH: f32 = 2.;
-/// A rough average glyph width as a share of the font size, to estimate the footer's width.
-const FOOTER_GLYPH_WIDTH_RATIO: f32 = 0.6;
-const FOOTER_CHIP_PADDING: f32 = 16.;
-const FOOTER_RING_WIDTH: f32 = 28.;
-const FOOTER_SPACING_SLACK: f32 = 24.;
-/// How often the footer's git status is read again between Claude's turns.
+/// A rough average glyph width as a share of the font size, to estimate the bar's width.
+const BAR_GLYPH_WIDTH_RATIO: f32 = 0.6;
+const BAR_CHIP_PADDING: f32 = 16.;
+const BAR_RING_WIDTH: f32 = 28.;
+const BAR_SPACING_SLACK: f32 = 24.;
+/// How wide the model's name may get once the bar shortens its labels, and in the narrowest panes.
+const BAR_COMPACT_MODEL_MAX_WIDTH: f32 = 110.;
+const BAR_MINIMAL_MODEL_MAX_WIDTH: f32 = 56.;
+/// How often the bar's git status is read again between Claude's turns.
 const GIT_POLL_INTERVAL: Duration = Duration::from_secs(15);
 const QUEUED_PREVIEW_CHARS: usize = 160;
 const QUEUED_ALREADY_SENT: &str = "A mensagem já começou a ser lida.";
@@ -2048,30 +2050,19 @@ impl ComposerView {
         };
         self.sync_question(ctx);
         let typed = self.buffer_text(ctx);
-        let mut answers = Vec::new();
-        for (index, question) in questions.iter().enumerate() {
-            let labels: Vec<&str> = self
-                .question
-                .selected
-                .get(index)
-                .into_iter()
-                .flatten()
-                .filter_map(|&option| question.options.get(option))
-                .map(|option| option.label.as_str())
-                .collect();
-            let own_text = if index == self.question.active {
-                typed.as_str()
-            } else {
-                ""
-            };
-            let Some(answer) = logic::question_answer(&labels, own_text) else {
-                // Every question needs an answer before sending.
-                self.question.active = index;
+        let answers = match presentation::form_question_answers(
+            &questions,
+            &self.question.selected,
+            self.question.active,
+            &typed,
+        ) {
+            Ok(answers) => answers,
+            Err(unanswered) => {
+                self.question.active = unanswered;
                 ctx.notify();
                 return;
-            };
-            answers.push((question.question.clone(), answer));
-        }
+            }
+        };
         self.clear_text(ctx);
         self.session.update(ctx, |session, ctx| {
             session.answer_question(&request_id, answers, ctx)
@@ -2390,8 +2381,11 @@ impl ComposerView {
                     .is_voice_enabled()
                 {
                     VOICE_NOT_ALLOWED_MESSAGE
-                } else {
+                } else if !crate::settings::AISettings::as_ref(ctx).is_voice_input_enabled(ctx) {
                     VOICE_DISABLED_MESSAGE
+                } else {
+                    // The editor already explained it (microphone, quota or device failure).
+                    return;
                 };
                 let window_id = ctx.window_id();
                 crate::workspace::ToastStack::handle(ctx).update(ctx, |toasts, ctx| {
@@ -2464,48 +2458,9 @@ impl ComposerView {
             .finish(),
         );
 
-        let is_working = self.is_working(app);
-        let can_send = !self.is_editor_empty || self.has_attachments();
-        let mut left = Flex::row()
-            .with_main_axis_size(MainAxisSize::Min)
-            .with_cross_axis_alignment(CrossAxisAlignment::Center)
-            .with_spacing(2.)
-            .with_child(widgets::icon_button(
-                look,
-                self.mouse.attach.clone(),
-                WarpIcon::Plus,
-                sizes.button_size,
-                ComposerAction::AttachFiles,
-            ))
-            .with_child(self.render_mic_button(look));
-        if let Some(kind) = self.artifact_kind {
-            left.add_child(
-                Container::new(self.render_artifact_kind_chip(look, kind))
-                    .with_padding_left(4.)
-                    .finish(),
-            );
-        }
-        let mut controls = Flex::row()
-            .with_main_axis_size(MainAxisSize::Max)
-            .with_main_axis_alignment(MainAxisAlignment::SpaceBetween)
-            .with_cross_axis_alignment(CrossAxisAlignment::Center)
-            .with_child(left.finish());
-        let mut right = Flex::row()
-            .with_main_axis_size(MainAxisSize::Min)
-            .with_cross_axis_alignment(CrossAxisAlignment::Center)
-            .with_spacing(10.);
-        if self.last_escape.is_some() {
-            right.add_child(look.text(
-                "Esc de novo para interromper",
-                sizes.tiny_font_size,
-                palette.text_faint.0,
-            ));
-        }
-        right.add_child(self.render_send_button(look, is_working && !can_send, can_send));
-        controls.add_child(right.finish());
         column.add_child(
-            Container::new(controls.finish())
-                .with_padding_top(6.)
+            Container::new(self.render_bar(look, app))
+                .with_padding_top(8.)
                 .finish(),
         );
 
@@ -2575,10 +2530,15 @@ impl ComposerView {
     }
 
     /// The kind of artifact the next message asks for, in the accent color; a click offers to
-    /// remove it.
-    fn render_artifact_kind_chip(&self, look: &Look, kind: ArtifactKind) -> Box<dyn Element> {
+    /// remove it. Unlabeled, only its icon shows.
+    fn render_artifact_kind_chip(
+        &self,
+        look: &Look,
+        kind: ArtifactKind,
+        labeled: bool,
+    ) -> Box<dyn Element> {
         let look = look.clone();
-        let label = kind_label_pt(kind);
+        let label = labeled.then(|| kind_label_pt(kind));
         let warp_icon = artifact_kind_icon(kind);
         let chip = Hoverable::new(self.mouse.artifact_kind.clone(), move |state| {
             let palette = &look.palette;
@@ -2591,11 +2551,9 @@ impl ComposerView {
                         .with_cross_axis_alignment(CrossAxisAlignment::Center)
                         .with_spacing(6.)
                         .with_child(icon(warp_icon, palette.accent.0, sizes.small_icon_size))
-                        .with_child(look.medium_text(
-                            label,
-                            sizes.small_font_size,
-                            palette.accent.0,
-                        ))
+                        .with_children(label.map(|label| {
+                            look.medium_text(label, sizes.small_font_size, palette.accent.0)
+                        }))
                         .with_child(icon(
                             WarpIcon::ChevronDown,
                             palette.accent.0,
@@ -2922,9 +2880,12 @@ impl ComposerView {
         .finish()
     }
 
-    /// The permission mode on the left, the model, effort and context ring on the right.
-    fn render_footer(&self, look: &Look, app: &AppContext) -> Box<dyn Element> {
+    /// The box's bottom bar: attach, dictation, the permission mode and the branch on the left; the
+    /// model, the context ring and send on the right. As the pane narrows, the branch goes first,
+    /// then the labels shorten, and whatever still doesn't fit is clipped rather than overflowing.
+    fn render_bar(&self, look: &Look, app: &AppContext) -> Box<dyn Element> {
         let palette = &look.palette;
+        let sizes = &look.sizes;
         let session = self.session.as_ref(app);
         let conversation = session.conversation();
         let mode_index =
@@ -2938,13 +2899,18 @@ impl ComposerView {
             "bypassPermissions" => WarpIcon::AlertTriangle,
             _ => WarpIcon::Lock,
         };
-        let mode_chip = || {
+        let mode_chip = |labeled: bool| {
+            let label = labeled
+                .then(|| (mode.label.to_owned(), mode_color))
+                .into_iter()
+                .collect();
             SavePosition::new(
-                widgets::footer_control(
+                widgets::bar_control(
                     look,
                     self.mouse.mode.clone(),
                     Some((mode_icon, mode_color)),
-                    vec![(mode.label.to_owned(), mode_color)],
+                    label,
+                    None,
                     ComposerAction::ToggleModeMenu,
                 ),
                 &self.position_id("mode_chip"),
@@ -2958,21 +2924,26 @@ impl ComposerView {
             conversation.session().model.as_deref(),
         );
         let (levels, current) = self.effort_state(app);
-        let mut parts = vec![(model_name, palette.text_muted.0)];
-        if !levels.is_empty()
-            && let Some(effort) = current
-                .map(|index| levels[index].clone())
-                .or_else(|| session.effort().map(str::to_owned))
-        {
-            parts.push((logic::effort_label(&effort), palette.text_faint.0));
-        }
-        let model_chip = || {
+        let effort = (!levels.is_empty())
+            .then(|| {
+                current
+                    .map(|index| levels[index].clone())
+                    .or_else(|| session.effort().map(str::to_owned))
+            })
+            .flatten()
+            .map(|effort| (logic::effort_label(&effort), palette.text_faint.0));
+        let model_name = (model_name, palette.text_muted.0);
+        let model_parts: Vec<(String, ColorU)> = std::iter::once(model_name.clone())
+            .chain(effort.clone())
+            .collect();
+        let model_chip = |parts: Vec<(String, ColorU)>, max_width: Option<f32>| {
             SavePosition::new(
-                widgets::footer_control(
+                widgets::bar_control(
                     look,
                     self.mouse.model.clone(),
                     None,
-                    parts.clone(),
+                    parts,
+                    max_width,
                     ComposerAction::TogglePicker,
                 ),
                 &self.position_id("model_chip"),
@@ -3012,118 +2983,195 @@ impl ComposerView {
             })
         };
 
-        let right = || {
-            Flex::row()
+        let is_working = self.is_working(app);
+        let can_send = !self.is_editor_empty || self.has_attachments();
+        let send = || self.render_send_button(look, is_working && !can_send, can_send);
+        let escape_hint = self
+            .last_escape
+            .is_some()
+            .then_some("Esc de novo para interromper");
+
+        let left = |labeled: bool, with_git: bool| {
+            let mut row = Flex::row()
                 .with_main_axis_size(MainAxisSize::Min)
                 .with_cross_axis_alignment(CrossAxisAlignment::Center)
                 .with_spacing(2.)
-                .with_child(model_chip())
-                .with_child(ring())
+                .with_child(widgets::icon_button(
+                    look,
+                    self.mouse.attach.clone(),
+                    WarpIcon::Plus,
+                    sizes.button_size,
+                    ComposerAction::AttachFiles,
+                ))
+                .with_child(self.render_mic_button(look));
+            if let Some(kind) = self.artifact_kind {
+                row.add_child(
+                    Container::new(self.render_artifact_kind_chip(look, kind, labeled))
+                        .with_padding_left(2.)
+                        .finish(),
+                );
+            }
+            row.add_child(mode_chip(labeled));
+            if with_git {
+                row.extend(git_chip());
+            }
+            row.finish()
+        };
+        let right = |parts: Vec<(String, ColorU)>,
+                     model_max_width: Option<f32>,
+                     with_ring: bool,
+                     with_hint: bool| {
+            let mut row = Flex::row()
+                .with_main_axis_size(MainAxisSize::Min)
+                .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                .with_spacing(2.);
+            if with_hint && let Some(hint) = escape_hint {
+                row.add_child(
+                    Container::new(look.text(hint, sizes.tiny_font_size, palette.text_faint.0))
+                        .with_padding_right(6.)
+                        .finish(),
+                );
+            }
+            row.add_child(model_chip(parts, model_max_width));
+            if with_ring {
+                row.add_child(ring());
+            }
+            row.add_child(Container::new(send()).with_padding_left(4.).finish());
+            row.finish()
+        };
+        let bar = |left: Box<dyn Element>, right: Box<dyn Element>| {
+            Flex::row()
+                .with_main_axis_size(MainAxisSize::Max)
+                .with_main_axis_alignment(MainAxisAlignment::SpaceBetween)
+                .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                .with_child(left)
+                .with_child(right)
                 .finish()
         };
-        let mut left = Flex::row()
-            .with_main_axis_size(MainAxisSize::Min)
-            .with_cross_axis_alignment(CrossAxisAlignment::Center)
-            .with_spacing(2.)
-            .with_child(mode_chip());
-        left.extend(git_chip());
-        let inline = Flex::row()
-            .with_main_axis_size(MainAxisSize::Max)
-            .with_main_axis_alignment(MainAxisAlignment::SpaceBetween)
-            .with_cross_axis_alignment(CrossAxisAlignment::Center)
-            .with_child(Shrinkable::new(1., left.finish()).finish())
-            .with_child(right())
-            .finish();
 
-        // When the branch chip doesn't fit beside the others (a long branch, a workspace's
-        // "+N repos"), it moves to its own line under the mode instead of pushing the model past
-        // the pane's edge.
-        let mut stacked = Flex::column()
-            .with_main_axis_size(MainAxisSize::Min)
-            .with_cross_axis_alignment(CrossAxisAlignment::Start)
-            .with_spacing(2.)
-            .with_child(
-                Flex::row()
-                    .with_main_axis_size(MainAxisSize::Max)
-                    .with_main_axis_alignment(MainAxisAlignment::SpaceBetween)
-                    .with_cross_axis_alignment(CrossAxisAlignment::Center)
-                    .with_child(mode_chip())
-                    .with_child(right())
-                    .finish(),
-            );
-        stacked.extend(git_chip());
-        let inline_width = self.footer_inline_width(look, mode.label, &parts);
-
-        // In narrow panes the chips flow onto more lines instead of running over each other.
-        let mut wrapped = warpui::elements::Wrap::row()
-            .with_cross_axis_alignment(CrossAxisAlignment::Center)
-            .with_spacing(2.)
-            .with_run_spacing(2.);
-        wrapped.extend(
-            std::iter::once(mode_chip())
-                .chain(git_chip())
-                .chain([model_chip(), ring()]),
+        let widths = self.bar_widths(look, mode.label, &model_parts, escape_hint);
+        let full = bar(
+            left(true, true),
+            right(model_parts.clone(), None, true, true),
         );
-
-        Container::new(
-            Clipped::new(
-                warpui::elements::SizeConstraintSwitch::new(
-                    inline,
-                    [
-                        (
-                            warpui::elements::SizeConstraintCondition::WidthLessThan(
-                                FOOTER_WRAP_WIDTH,
-                            ),
-                            wrapped.finish(),
-                        ),
-                        (
-                            warpui::elements::SizeConstraintCondition::WidthLessThan(inline_width),
-                            stacked.finish(),
-                        ),
-                    ],
-                )
-                .finish(),
+        let without_branch = bar(left(true, false), right(model_parts, None, true, true));
+        let compact = bar(
+            left(false, false),
+            right(
+                vec![model_name.clone()],
+                Some(BAR_COMPACT_MODEL_MAX_WIDTH),
+                true,
+                false,
+            ),
+        );
+        let minimal = bar(
+            left(false, false),
+            right(
+                vec![model_name],
+                Some(BAR_MINIMAL_MODEL_MAX_WIDTH),
+                false,
+                false,
+            ),
+        );
+        Clipped::new(
+            SizeConstraintSwitch::new(
+                full,
+                [
+                    (
+                        SizeConstraintCondition::WidthLessThan(widths.compact),
+                        minimal,
+                    ),
+                    (
+                        SizeConstraintCondition::WidthLessThan(widths.without_branch),
+                        compact,
+                    ),
+                    (
+                        SizeConstraintCondition::WidthLessThan(widths.full),
+                        without_branch,
+                    ),
+                ],
             )
             .finish(),
         )
-        .with_padding_top(6.)
         .finish()
     }
 
-    /// Roughly how wide the footer's chips are side by side, to tell when the branch chip has to
-    /// move to its own line.
-    fn footer_inline_width(
+    /// Roughly how wide the bar is at each of its fuller layouts, to tell when to fall back to the
+    /// next one.
+    fn bar_widths(
         &self,
         look: &Look,
         mode: &str,
         model_parts: &[(String, ColorU)],
-    ) -> f32 {
-        let size = look.sizes.small_font_size;
-        let glyphs = |text: &str| text.chars().count() as f32 * size * FOOTER_GLYPH_WIDTH_RATIO;
-        let icon = look.sizes.small_icon_size + 5.;
-        let mode_width = FOOTER_CHIP_PADDING + icon + glyphs(mode) + icon;
-        let model_width = FOOTER_CHIP_PADDING
+        escape_hint: Option<&str>,
+    ) -> BarWidths {
+        let sizes = &look.sizes;
+        let glyphs =
+            |text: &str, size: f32| text.chars().count() as f32 * size * BAR_GLYPH_WIDTH_RATIO;
+        let small = |text: &str| glyphs(text, sizes.small_font_size);
+        let icon = sizes.small_icon_size + 5.;
+        let artifact = |labeled: bool| {
+            self.artifact_kind.map_or(0., |kind| {
+                let label = if labeled {
+                    small(kind_label_pt(kind)) + 6.
+                } else {
+                    0.
+                };
+                BAR_CHIP_PADDING + 4. + icon + label + icon
+            })
+        };
+        let buttons = 2. * sizes.button_size + 2.;
+        let mode_labeled = BAR_CHIP_PADDING + icon + small(mode) + icon;
+        let mode_icon_only = BAR_CHIP_PADDING + icon + icon;
+        let model_full = BAR_CHIP_PADDING
             + model_parts
                 .iter()
-                .map(|(text, _)| glyphs(text) + 5.)
+                .map(|(text, _)| small(text) + 5.)
                 .sum::<f32>()
-            + icon
-            + FOOTER_RING_WIDTH;
-        let git_width = self.git.first().map_or(0., |status| {
+            + icon;
+        let model_compact = BAR_CHIP_PADDING
+            + model_parts
+                .first()
+                .map_or(0., |(text, _)| small(text))
+                .min(BAR_COMPACT_MODEL_MAX_WIDTH)
+            + 5.
+            + icon;
+        let send = sizes.button_size + 4.;
+        let hint = escape_hint.map_or(0., |hint| glyphs(hint, sizes.tiny_font_size) + 8.);
+        let git = self.git.first().map_or(0., |status| {
             let (added, removed) = git_status::total_changes(&self.git);
             let (added, removed) = git_status::diff_parts(added, removed);
             let other_repos = self.git.len().saturating_sub(1);
             let mut width =
-                FOOTER_CHIP_PADDING + icon + glyphs(&status.branch).min(GIT_BRANCH_MAX_WIDTH);
+                BAR_CHIP_PADDING + icon + small(&status.branch).min(GIT_BRANCH_MAX_WIDTH);
             if other_repos > 0 {
-                width += glyphs(&format!("+{other_repos} repos")) + 5. + icon;
+                width += small(&format!("+{other_repos} repos")) + 5. + icon;
             }
             for part in added.iter().chain(removed.iter()) {
-                width += glyphs(part) + 5.;
+                width += small(part) + 5.;
             }
             width
         });
-        mode_width + git_width + model_width + FOOTER_SPACING_SLACK
+
+        let without_branch = buttons
+            + artifact(true)
+            + mode_labeled
+            + hint
+            + model_full
+            + BAR_RING_WIDTH
+            + send
+            + BAR_SPACING_SLACK;
+        BarWidths {
+            full: without_branch + git,
+            without_branch,
+            compact: buttons
+                + artifact(false)
+                + mode_icon_only
+                + model_compact
+                + BAR_RING_WIDTH
+                + send
+                + BAR_SPACING_SLACK,
+        }
     }
 
     /// The branch of the chat's folder and the uncommitted changes of every repository it works
@@ -3267,6 +3315,14 @@ impl ComposerView {
         .on_click(|ctx, _, _| ctx.dispatch_typed_action(ComposerAction::OpenContext))
         .finish()
     }
+}
+
+/// Estimated widths of the composer bar's layouts, from fullest to most compact.
+struct BarWidths {
+    full: f32,
+    without_branch: f32,
+    /// Shortened labels and no branch.
+    compact: f32,
 }
 
 /// The arc icon for a context ring filled to `fraction`, in steps of 5%.
@@ -3454,7 +3510,6 @@ impl View for ComposerView {
             column.add_child(Container::new(card).with_padding_bottom(8.).finish());
         }
         column.add_child(self.render_box(&look, app));
-        column.add_child(self.render_footer(&look, app));
 
         let mut stack = Stack::new().with_child(column.finish());
         if !self.mentions.is_empty() {

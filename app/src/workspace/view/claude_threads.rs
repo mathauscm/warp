@@ -67,31 +67,41 @@ const SESSION_EXIT_GRACE: Duration = Duration::from_millis(800);
 const NEW_THREAD_TITLE: &str = "Nova thread";
 /// Threads listed per project, and under "Recentes", until "Mostrar mais" is clicked.
 const RECENT_THREAD_LIMIT: usize = 10;
+/// Projects listed, besides the ones with a thread open in a tab, until "Mostrar mais" is
+/// clicked.
+const PROJECT_LIMIT: usize = 8;
 const MENU_WIDTH: f32 = 210.;
 /// Gap between a thread's "⋯" button and the menu opening to its right.
 const MENU_OFFSET: f32 = 8.;
 const PANEL_PADDING: f32 = 8.;
-const PROJECT_SPACING: f32 = 6.;
+const PROJECT_SPACING: f32 = 2.;
 /// Space above every section header but the first.
 const SECTION_SPACING: f32 = 14.;
 const ROW_SPACING: f32 = 1.;
 const ROW_HORIZONTAL_PADDING: f32 = 8.;
-const PROJECT_ROW_VERTICAL_PADDING: f32 = 6.;
-const THREAD_ROW_VERTICAL_PADDING: f32 = 6.;
+const NAV_ROW_VERTICAL_PADDING: f32 = 6.;
+const PROJECT_ROW_VERTICAL_PADDING: f32 = 4.;
+const THREAD_ROW_VERTICAL_PADDING: f32 = 4.;
 const ROW_CORNER_RADIUS: f32 = 8.;
 const BUTTON_CORNER_RADIUS: f32 = 6.;
-/// Lines a thread's title up with its project's name, past the folder icon.
+/// Lines a thread's status dot up with its project's name, past the folder icon.
 const THREAD_INDENT: f32 = FOLDER_ICON_SIZE + ICON_TEXT_GAP;
 const CHEVRON_SIZE: f32 = 12.;
 const SECTION_CHEVRON_SIZE: f32 = 10.;
 const ACTION_ICON_SIZE: f32 = 14.;
 const ACTION_BUTTON_PADDING: f32 = 3.;
 const ICON_TEXT_GAP: f32 = 9.;
-const SECTION_FONT_SIZE: f32 = 13.;
+const SECTION_FONT_SIZE: f32 = 11.;
 const HEADER_FONT_SIZE: f32 = 17.;
 const HEADER_ICON_SIZE: f32 = 16.;
-const FOLDER_ICON_SIZE: f32 = 16.;
+const FOLDER_ICON_SIZE: f32 = 14.;
 const NEW_CHAT_ICON_SIZE: f32 = 16.;
+const STATUS_DOT_SIZE: f32 = 6.;
+/// Wide enough for the halo around a working thread's dot, so every title starts at the same x.
+const STATUS_DOT_SLOT: f32 = 12.;
+const STATUS_DOT_GAP: f32 = 6.;
+/// Opacity of the halo around a working thread's dot.
+const STATUS_HALO_OPACITY: u8 = 25;
 const FOLDER_ICON: &str = "bundled/svg/picolas-folder.svg";
 const FOLDER_OPEN_ICON: &str = "bundled/svg/picolas-folder-open.svg";
 const NEW_CHAT_ICON: &str = "bundled/svg/picolas-new-chat.svg";
@@ -169,6 +179,8 @@ pub enum ClaudeThreadsAction {
     ToggleSection(ThreadSection),
     /// Shows every thread of the list, or only the latest again.
     ToggleShowAllThreads(ThreadList),
+    /// Shows every project, or only the first `PROJECT_LIMIT` and the ones with open threads again.
+    ToggleShowAllProjects,
     NewThread(PathBuf),
     /// Starts a thread in the home folder.
     NewChat,
@@ -249,6 +261,11 @@ pub struct ClaudeThreadsView {
     is_visible: bool,
     /// Lists showing every thread instead of the latest `RECENT_THREAD_LIMIT`.
     show_all_threads: HashSet<ThreadList>,
+    /// Whether every project is listed instead of the first `PROJECT_LIMIT`.
+    show_all_projects: bool,
+    /// The projects the last render left behind "Mostrar mais", whose saved positions are stale,
+    /// so dragging a project ignores them.
+    hidden_projects: RefCell<HashSet<PathBuf>>,
     /// The thread whose row is asking "Excluir?".
     pending_delete: Option<String>,
     /// Threads on their way to the Trash, hidden from the list meanwhile.
@@ -371,6 +388,8 @@ impl ClaudeThreadsView {
             scan_epoch: 0,
             is_visible: false,
             show_all_threads: HashSet::new(),
+            show_all_projects: false,
+            hidden_projects: RefCell::new(HashSet::new()),
             pending_delete: None,
             deleting: HashSet::new(),
             thread_menu,
@@ -923,13 +942,16 @@ impl ClaudeThreadsView {
     /// cursor. The order is saved when the drag ends.
     fn drag_project(&mut self, path: &Path, position: RectF, ctx: &mut ViewContext<Self>) {
         let projects = &mut self.config.projects;
+        let hidden = self.hidden_projects.borrow();
         let Some(from) = projects.iter().position(|p| p.path == path) else {
             return;
         };
         let cursor_y = position.center().y();
         let to = projects.iter().position(|project| {
-            ctx.element_position_by_id(project_block_position_id(&project.path))
-                .is_some_and(|rect| rect.min_y() <= cursor_y && cursor_y < rect.max_y())
+            !hidden.contains(&project.path)
+                && ctx
+                    .element_position_by_id(project_block_position_id(&project.path))
+                    .is_some_and(|rect| rect.min_y() <= cursor_y && cursor_y < rect.max_y())
         });
         if let Some(to) = to
             && to != from
@@ -1363,6 +1385,10 @@ impl TypedActionView for ClaudeThreadsView {
                 }
                 ctx.notify();
             }
+            ClaudeThreadsAction::ToggleShowAllProjects => {
+                self.show_all_projects = !self.show_all_projects;
+                ctx.notify();
+            }
             ClaudeThreadsAction::NewThread(path) => {
                 let unused = NativeChatRegistry::as_ref(ctx).unused_chat_in(path, ctx);
                 ctx.dispatch_typed_action_deferred(WorkspaceAction::OpenClaudeChat {
@@ -1486,7 +1512,7 @@ struct Palette {
     row_active: WarpThemeFill,
     button_hover: WarpThemeFill,
     working: WarpThemeFill,
-    claude: WarpThemeFill,
+    blocked: WarpThemeFill,
 }
 
 impl Palette {
@@ -1503,10 +1529,7 @@ impl Palette {
             row_active: internal_colors::fg_overlay_2(theme),
             button_hover: internal_colors::fg_overlay_3(theme),
             working: theme.accent(),
-            claude: CLIAgent::Claude
-                .brand_color()
-                .map(WarpThemeFill::Solid)
-                .unwrap_or_else(|| theme.accent()),
+            blocked: WarpThemeFill::Solid(theme.ui_yellow_color()),
         }
     }
 }
@@ -1516,6 +1539,7 @@ impl Palette {
 struct Fonts {
     family: FamilyId,
     medium: Properties,
+    semibold: Properties,
 }
 
 impl Fonts {
@@ -1523,6 +1547,7 @@ impl Fonts {
         Self {
             family: family.unwrap_or_else(|| appearance.ui_font_family()),
             medium: Properties::default().weight(Weight::Medium),
+            semibold: Properties::default().weight(Weight::Semibold),
         }
     }
 }
@@ -1836,8 +1861,8 @@ impl ClaudeThreadsView {
             ThreadSection::Pinned | ThreadSection::Recent | ThreadSection::Archived => None,
         };
         let label = match count {
-            Some(count) => format!("{} ({count})", section.label()),
-            None => section.label().to_owned(),
+            Some(count) => format!("{} ({count})", section.label().to_uppercase()),
+            None => section.label().to_uppercase(),
         };
         // The menu hangs from the button, which has to stay while the pointer moves to the menu.
         let is_add_menu_open = section == ThreadSection::Projects && self.is_add_project_menu_open;
@@ -1845,9 +1870,9 @@ impl ClaudeThreadsView {
             self.mouse_state(format!("section:{section:?}")),
             move |hover_state| {
                 let color = if hover_state.is_hovered() {
-                    palette.main_text
-                } else {
                     palette.sub_text
+                } else {
+                    palette.detail_text
                 };
                 let mut label = Flex::row()
                     .with_main_axis_size(MainAxisSize::Min)
@@ -1855,7 +1880,7 @@ impl ClaudeThreadsView {
                     .with_spacing(4.)
                     .with_child(
                         Text::new_inline(label, fonts.family, SECTION_FONT_SIZE)
-                            .with_style(fonts.medium)
+                            .with_style(fonts.semibold)
                             .with_color(color.into())
                             .finish(),
                     );
@@ -1891,10 +1916,21 @@ impl ClaudeThreadsView {
             .finish()
     }
 
-    /// Every project folder with its threads; while searching, only the projects with matches,
-    /// expanded.
+    /// Every project folder with its threads, past the first `PROJECT_LIMIT` only the ones
+    /// `foldable_projects` keeps until "Mostrar mais" is clicked; while searching, only the
+    /// projects with matches, expanded.
     fn render_projects(&self, groups: &ThreadGroups, rows: RowContext<'_>) -> Box<dyn Element> {
         let is_searching = !self.search_query.is_empty();
+        let foldable = if is_searching {
+            HashSet::new()
+        } else {
+            self.foldable_projects(groups, rows)
+        };
+        let hidden = if self.show_all_projects {
+            HashSet::new()
+        } else {
+            foldable.clone()
+        };
         let mut list = Flex::column()
             .with_main_axis_size(MainAxisSize::Min)
             .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
@@ -1903,6 +1939,9 @@ impl ClaudeThreadsView {
             list.add_child(render_empty_state(rows));
         }
         for project in &self.config.projects {
+            if hidden.contains(&project.path) {
+                continue;
+            }
             let threads = groups
                 .by_project
                 .get(&project.path)
@@ -1911,12 +1950,17 @@ impl ClaudeThreadsView {
             if is_searching && threads.is_empty() {
                 continue;
             }
+            let is_expanded = is_searching || !project.collapsed;
+            let is_highlighted = is_expanded
+                || threads
+                    .iter()
+                    .any(|thread| is_thread_active(&thread.session_id, rows));
             let mut block = Flex::column()
                 .with_main_axis_size(MainAxisSize::Min)
                 .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
                 .with_spacing(ROW_SPACING)
-                .with_child(self.render_project_row(project, rows));
-            if is_searching || !project.collapsed {
+                .with_child(self.render_project_row(project, is_highlighted, rows));
+            if is_expanded {
                 if threads.is_empty() {
                     if self.has_scanned {
                         block.add_child(render_note("Nenhum chat", THREAD_INDENT, rows));
@@ -1936,7 +1980,46 @@ impl ClaudeThreadsView {
                     .finish(),
             );
         }
+        if !foldable.is_empty() {
+            let label = if self.show_all_projects {
+                "Mostrar menos".to_owned()
+            } else {
+                format!("Mostrar mais ({})", foldable.len())
+            };
+            list.add_child(self.render_show_all_toggle(
+                "show-all:projects".to_owned(),
+                label,
+                self.show_all_projects,
+                0.,
+                ClaudeThreadsAction::ToggleShowAllProjects,
+                rows,
+            ));
+        }
+        *self.hidden_projects.borrow_mut() = hidden;
         list.finish()
+    }
+
+    /// The projects past the first `PROJECT_LIMIT` that "Mostrar mais" can hide: the ones without a
+    /// thread open in a tab, unless being dragged.
+    fn foldable_projects(&self, groups: &ThreadGroups, rows: RowContext<'_>) -> HashSet<PathBuf> {
+        self.config
+            .projects
+            .iter()
+            .skip(PROJECT_LIMIT)
+            .filter(|project| {
+                let is_dragged = self
+                    .drag_state(format!("project:{}", project.path.display()))
+                    .is_dragging();
+                let has_open_thread = groups.by_project.get(&project.path).is_some_and(|threads| {
+                    threads.iter().any(|thread| {
+                        thread_status(&thread.session_id, rows.app).is_some()
+                            || is_thread_active(&thread.session_id, rows)
+                    })
+                });
+                !is_dragged && !has_open_thread
+            })
+            .map(|project| project.path.clone())
+            .collect()
     }
 
     /// Every workspace with its folders and threads; while searching, only the workspaces with
@@ -2012,7 +2095,7 @@ impl ClaudeThreadsView {
             .with_spacing(ICON_TEXT_GAP)
             .with_child(render_svg(
                 WORKSPACE_ICON,
-                rows.palette.main_text,
+                rows.palette.sub_text,
                 FOLDER_ICON_SIZE,
             ))
             .with_child(Shrinkable::new(1., input).finish())
@@ -2042,6 +2125,11 @@ impl ClaudeThreadsView {
         } = rows;
         let id = workspace.id.clone();
         let name = workspace.name.clone();
+        let name_color = if workspace.collapsed {
+            palette.idle_text
+        } else {
+            palette.main_text
+        };
         let dir_count = match workspace.dirs.len() {
             1 => "1 pasta".to_owned(),
             count => format!("{count} pastas"),
@@ -2059,14 +2147,30 @@ impl ClaudeThreadsView {
             &workspace_menu_button_position_id(&id),
         )
         .finish();
-        let new_thread_button = render_icon_button(
-            WarpIcon::Plus,
+        let new_thread_action = ClaudeThreadsAction::NewWorkspaceThread(id.clone());
+        let new_thread_button = render_svg_button(
+            NEW_CHAT_ICON,
             "Nova thread no workspace",
             self.mouse_state(format!("workspace-new:{id}")),
-            ClaudeThreadsAction::NewWorkspaceThread(id.clone()),
+            ACTION_ICON_SIZE,
             palette,
             appearance,
+            move |ctx| ctx.dispatch_typed_action(new_thread_action.clone()),
         );
+        let new_thread_drag_state = self.drag_state(format!("workspace-new:{id}"));
+        let is_dragging_new_thread = new_thread_drag_state.is_dragging();
+        // Without a folder there's nothing to start a chat in yet: clicking asks for one.
+        let new_thread_button = match workspace.primary_dir() {
+            Some(cwd) => draggable_into_split(
+                new_thread_drag_state,
+                new_thread_button,
+                WorkspaceAction::DropNewClaudeChat {
+                    cwd: Some(cwd.to_path_buf()),
+                    workspace: Some(workspace.chat_workspace(cwd)),
+                },
+            ),
+            None => new_thread_button,
+        };
         Hoverable::new(
             self.mouse_state(format!("workspace:{id}")),
             move |hover_state| {
@@ -2074,7 +2178,7 @@ impl ClaudeThreadsView {
                     .with_main_axis_size(MainAxisSize::Min)
                     .with_cross_axis_alignment(CrossAxisAlignment::Center)
                     .with_spacing(2.);
-                if hover_state.is_hovered() || is_menu_open {
+                if hover_state.is_hovered() || is_menu_open || is_dragging_new_thread {
                     meta.add_child(menu_button);
                     meta.add_child(new_thread_button);
                 } else {
@@ -2093,7 +2197,7 @@ impl ClaudeThreadsView {
                     .with_spacing(ICON_TEXT_GAP)
                     .with_child(render_svg(
                         WORKSPACE_ICON,
-                        palette.main_text,
+                        palette.sub_text,
                         FOLDER_ICON_SIZE,
                     ))
                     .with_child(
@@ -2101,7 +2205,7 @@ impl ClaudeThreadsView {
                             1.,
                             Text::new_inline(name, fonts.family, PROJECT_FONT_SIZE)
                                 .with_clip(ClipConfig::ellipsis())
-                                .with_color(palette.main_text.into())
+                                .with_color(name_color.into())
                                 .finish(),
                         )
                         .finish(),
@@ -2293,7 +2397,7 @@ impl ClaudeThreadsView {
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
             .with_child(
                 Text::new_inline("Picolas Code", fonts.family, HEADER_FONT_SIZE)
-                    .with_style(Properties::default().weight(Weight::Semibold))
+                    .with_style(fonts.semibold)
                     .with_color(palette.main_text.into())
                     .finish(),
             )
@@ -2308,21 +2412,31 @@ impl ClaudeThreadsView {
     }
 
     /// "Novo chat" (a chat in the home folder) and "Artefatos" (the gallery of what Claude made).
+    /// Dragged onto a pane, each opens split there instead.
     fn render_new_chat_row(&self, rows: RowContext<'_>) -> Box<dyn Element> {
         Container::new(
             Flex::column()
+                .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
+                .with_spacing(ROW_SPACING + 1.)
                 .with_child(self.render_nav_row(
                     "new-chat",
                     NEW_CHAT_ICON,
                     "Novo chat",
+                    NavRowStyle::Primary,
                     ClaudeThreadsAction::NewChat,
+                    WorkspaceAction::DropNewClaudeChat {
+                        cwd: None,
+                        workspace: None,
+                    },
                     rows,
                 ))
                 .with_child(self.render_nav_row(
                     "artifacts",
                     ARTIFACTS_ICON,
                     "Artefatos",
+                    NavRowStyle::Secondary,
                     ClaudeThreadsAction::OpenArtifacts,
+                    WorkspaceAction::DropArtifacts,
                     rows,
                 ))
                 .finish(),
@@ -2337,36 +2451,61 @@ impl ClaudeThreadsView {
         key: &str,
         icon: &'static str,
         label: &'static str,
+        style: NavRowStyle,
         action: ClaudeThreadsAction,
+        drop_action: WorkspaceAction,
         rows: RowContext<'_>,
     ) -> Box<dyn Element> {
         let RowContext { palette, fonts, .. } = rows;
-        Hoverable::new(self.mouse_state(key.to_owned()), move |state| {
+        let row = Hoverable::new(self.mouse_state(key.to_owned()), move |state| {
+            let is_hovered = state.is_hovered();
+            let (color, weight, background) = match style {
+                NavRowStyle::Primary => (
+                    palette.main_text,
+                    fonts.medium,
+                    Some(if is_hovered {
+                        palette.row_active
+                    } else {
+                        palette.row_hover
+                    }),
+                ),
+                NavRowStyle::Secondary => (
+                    if is_hovered {
+                        palette.main_text
+                    } else {
+                        palette.sub_text
+                    },
+                    Properties::default(),
+                    is_hovered.then_some(palette.row_hover),
+                ),
+            };
             let content = Flex::row()
                 .with_main_axis_size(MainAxisSize::Max)
                 .with_cross_axis_alignment(CrossAxisAlignment::Center)
                 .with_spacing(ICON_TEXT_GAP)
-                .with_child(render_svg(icon, palette.main_text, NEW_CHAT_ICON_SIZE))
+                .with_child(render_svg(icon, color, NEW_CHAT_ICON_SIZE))
                 .with_child(
                     Text::new_inline(label, fonts.family, TITLE_FONT_SIZE)
-                        .with_color(palette.main_text.into())
+                        .with_style(weight)
+                        .with_color(color.into())
                         .finish(),
                 )
                 .finish();
-            let background = state.is_hovered().then_some(palette.row_hover);
-            render_row_container(content, PROJECT_ROW_VERTICAL_PADDING, background)
+            render_row_container(content, NAV_ROW_VERTICAL_PADDING, background)
         })
         .with_cursor(Cursor::PointingHand)
         .on_click(move |ctx, _, _| ctx.dispatch_typed_action(action.clone()))
-        .finish()
+        .finish();
+        draggable_into_split(self.drag_state(format!("nav:{key}")), row, drop_action)
     }
 
-    /// A folder icon, open while the project is expanded, and the folder's name. On hover come
-    /// the buttons for a new thread and removing the project. Clicking the row collapses or
-    /// expands it.
+    /// A folder icon, open while the project is expanded, and the folder's name, muted unless
+    /// `is_highlighted`. On hover come the buttons for a new thread and removing the project.
+    /// Clicking the row collapses or expands it.
     fn render_project_row(
         &self,
         project: &ThreadProject,
+        is_highlighted: bool,
         rows: RowContext<'_>,
     ) -> Box<dyn Element> {
         let RowContext {
@@ -2378,18 +2517,32 @@ impl ClaudeThreadsView {
         let path = project.path.clone();
         let key = path.display().to_string();
         let name = project.name();
+        let name_color = if is_highlighted {
+            palette.main_text
+        } else {
+            palette.idle_text
+        };
         let folder_icon = if project.collapsed && self.search_query.is_empty() {
             FOLDER_ICON
         } else {
             FOLDER_OPEN_ICON
         };
-        let new_thread_button = render_icon_button(
-            WarpIcon::Plus,
-            "Nova thread",
-            self.mouse_state(format!("project-new:{key}")),
-            ClaudeThreadsAction::NewThread(path.clone()),
-            palette,
-            appearance,
+        let new_thread_drag_state = self.drag_state(format!("project-new:{key}"));
+        let is_dragging_new_thread = new_thread_drag_state.is_dragging();
+        let new_thread_button = draggable_into_split(
+            new_thread_drag_state,
+            render_icon_button(
+                WarpIcon::Plus,
+                "Nova thread",
+                self.mouse_state(format!("project-new:{key}")),
+                ClaudeThreadsAction::NewThread(path.clone()),
+                palette,
+                appearance,
+            ),
+            WorkspaceAction::DropNewClaudeChat {
+                cwd: Some(path.clone()),
+                workspace: None,
+            },
         );
         let remove_button = render_icon_button(
             WarpIcon::X,
@@ -2408,7 +2561,8 @@ impl ClaudeThreadsView {
                     .with_main_axis_size(MainAxisSize::Min)
                     .with_cross_axis_alignment(CrossAxisAlignment::Center)
                     .with_spacing(2.);
-                if hover_state.is_hovered() {
+                // The "+" stays while it's dragged, since the drag outlives the row's hover.
+                if hover_state.is_hovered() || is_dragging_new_thread {
                     meta.add_child(remove_button);
                     meta.add_child(new_thread_button);
                 }
@@ -2420,13 +2574,13 @@ impl ClaudeThreadsView {
                     .with_main_axis_size(MainAxisSize::Max)
                     .with_cross_axis_alignment(CrossAxisAlignment::Center)
                     .with_spacing(ICON_TEXT_GAP)
-                    .with_child(render_svg(folder_icon, palette.main_text, FOLDER_ICON_SIZE))
+                    .with_child(render_svg(folder_icon, palette.sub_text, FOLDER_ICON_SIZE))
                     .with_child(
                         Shrinkable::new(
                             1.,
                             Text::new_inline(name, fonts.family, PROJECT_FONT_SIZE)
                                 .with_clip(ClipConfig::ellipsis())
-                                .with_color(palette.main_text.into())
+                                .with_color(name_color.into())
                                 .finish(),
                         )
                         .finish(),
@@ -2463,6 +2617,7 @@ impl ClaudeThreadsView {
                 ctx.dispatch_typed_action(ClaudeThreadsAction::DropProject);
             })
             .with_drag_axis(DragAxis::VerticalOnly)
+            .with_defer_to_handled_child_mouse_down()
             .finish()
     }
 
@@ -2489,45 +2644,60 @@ impl ClaudeThreadsView {
         if !self.search_query.is_empty() || threads.len() <= RECENT_THREAD_LIMIT {
             return;
         }
-        let RowContext { palette, fonts, .. } = rows;
-        let (label, icon) = if show_all {
-            ("Mostrar menos".to_owned(), WarpIcon::ChevronUp)
+        let label = if show_all {
+            "Mostrar menos".to_owned()
         } else {
-            (
-                format!("Mostrar mais ({})", threads.len() - RECENT_THREAD_LIMIT),
-                WarpIcon::ChevronDown,
-            )
+            format!("Mostrar mais ({})", threads.len() - RECENT_THREAD_LIMIT)
         };
-        let mouse_state = self.mouse_state(format!("show-all:{thread_list:?}"));
-        list.add_child(
-            Hoverable::new(mouse_state, move |hover_state| {
-                let color = if hover_state.is_hovered() {
-                    palette.main_text
-                } else {
-                    palette.sub_text
-                };
-                let content = Flex::row()
-                    .with_main_axis_size(MainAxisSize::Max)
-                    .with_cross_axis_alignment(CrossAxisAlignment::Center)
-                    .with_spacing(ICON_TEXT_GAP)
-                    .with_child(render_icon(icon, color, CHEVRON_SIZE))
-                    .with_child(
-                        Text::new_inline(label, fonts.family, META_FONT_SIZE)
-                            .with_color(color.into())
-                            .finish(),
-                    )
-                    .finish();
-                let content = Container::new(content).with_padding_left(indent).finish();
-                render_row_container(content, PROJECT_ROW_VERTICAL_PADDING, None)
-            })
-            .with_cursor(Cursor::PointingHand)
-            .on_click(move |ctx, _, _| {
-                ctx.dispatch_typed_action(ClaudeThreadsAction::ToggleShowAllThreads(
-                    thread_list.clone(),
-                ));
-            })
-            .finish(),
-        );
+        list.add_child(self.render_show_all_toggle(
+            format!("show-all:{thread_list:?}"),
+            label,
+            show_all,
+            indent,
+            ClaudeThreadsAction::ToggleShowAllThreads(thread_list),
+            rows,
+        ));
+    }
+
+    /// The muted "Mostrar mais"/"Mostrar menos" line under a list cut short.
+    fn render_show_all_toggle(
+        &self,
+        mouse_key: String,
+        label: String,
+        is_showing_all: bool,
+        indent: f32,
+        action: ClaudeThreadsAction,
+        rows: RowContext<'_>,
+    ) -> Box<dyn Element> {
+        let RowContext { palette, fonts, .. } = rows;
+        let icon = if is_showing_all {
+            WarpIcon::ChevronUp
+        } else {
+            WarpIcon::ChevronDown
+        };
+        Hoverable::new(self.mouse_state(mouse_key), move |hover_state| {
+            let color = if hover_state.is_hovered() {
+                palette.main_text
+            } else {
+                palette.sub_text
+            };
+            let content = Flex::row()
+                .with_main_axis_size(MainAxisSize::Max)
+                .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                .with_spacing(ICON_TEXT_GAP)
+                .with_child(render_icon(icon, color, CHEVRON_SIZE))
+                .with_child(
+                    Text::new_inline(label, fonts.family, META_FONT_SIZE)
+                        .with_color(color.into())
+                        .finish(),
+                )
+                .finish();
+            let content = Container::new(content).with_padding_left(indent).finish();
+            render_row_container(content, PROJECT_ROW_VERTICAL_PADDING, None)
+        })
+        .with_cursor(Cursor::PointingHand)
+        .on_click(move |ctx, _, _| ctx.dispatch_typed_action(action.clone()))
+        .finish()
     }
 
     /// The title with its age, or what the session is doing. The thread open in the focused pane
@@ -2541,37 +2711,14 @@ impl ClaudeThreadsView {
     ) -> Box<dyn Element> {
         let RowContext {
             now,
-            active_terminal_id,
-            active_chat_session_id,
             palette,
             fonts,
             appearance,
             app,
+            ..
         } = rows;
-        let running_session =
-            CLIAgentSessionsModel::as_ref(app).session_by_agent_session_id(&thread.session_id);
-        let is_active = running_session
-            .is_some_and(|(terminal_view_id, _)| Some(terminal_view_id) == active_terminal_id)
-            || active_chat_session_id == Some(thread.session_id.as_str());
-        let status = running_session
-            .map(|(_, session)| {
-                if matches!(session.status, CLIAgentSessionStatus::Blocked { .. }) {
-                    ThreadStatus::Blocked
-                } else if session.is_working_on_prompt() {
-                    ThreadStatus::Working
-                } else {
-                    ThreadStatus::Open
-                }
-            })
-            .or_else(|| {
-                NativeChatRegistry::as_ref(app)
-                    .status(&thread.session_id, app)
-                    .map(|status| match status {
-                        NativeChatStatus::Working => ThreadStatus::Working,
-                        NativeChatStatus::AwaitingUser => ThreadStatus::Blocked,
-                        NativeChatStatus::Idle => ThreadStatus::Open,
-                    })
-            });
+        let is_active = is_thread_active(&thread.session_id, rows);
+        let status = thread_status(&thread.session_id, app);
         let title = thread.title.clone();
         let age = claude_threads::format_age(thread.updated_at, now);
         let is_codex = thread.provider == ChatProvider::Codex;
@@ -2646,7 +2793,9 @@ impl ClaudeThreadsView {
         // other opens in a native chat split.
         let can_drop = thread.resume_command().is_some();
         let drop_cwd = thread.cwd.clone();
-        let is_running = running_session.is_some();
+        let is_running = CLIAgentSessionsModel::as_ref(app)
+            .session_by_agent_session_id(session_id)
+            .is_some();
         let is_renaming = rename_input.is_some();
 
         let row = Hoverable::new(
@@ -2679,27 +2828,14 @@ impl ClaudeThreadsView {
                 } else {
                     match status {
                         Some(status @ (ThreadStatus::Working | ThreadStatus::Blocked)) => {
-                            let color = status.color(palette);
-                            meta.add_child(
-                                Text::new_inline("● ", fonts.family, META_FONT_SIZE)
-                                    .with_color(color.into())
-                                    .finish(),
-                            );
                             meta.add_child(
                                 Text::new_inline(status.label(), fonts.family, META_FONT_SIZE)
                                     .with_style(fonts.medium)
-                                    .with_color(color.into())
+                                    .with_color(status.color(palette).into())
                                     .finish(),
                             );
                         }
                         Some(ThreadStatus::Open) | None => {
-                            if status.is_some() {
-                                meta.add_child(
-                                    Text::new_inline("● ", fonts.family, META_FONT_SIZE)
-                                        .with_color(palette.sub_text.into())
-                                        .finish(),
-                                );
-                            }
                             if is_codex {
                                 meta.add_child(
                                     Text::new_inline("Codex · ", fonts.family, META_FONT_SIZE)
@@ -2724,11 +2860,11 @@ impl ClaudeThreadsView {
                 } else {
                     palette.idle_text
                 };
-                let title_line = Flex::row()
+                let title = Flex::row()
                     .with_main_axis_size(MainAxisSize::Max)
-                    .with_main_axis_alignment(MainAxisAlignment::SpaceBetween)
                     .with_cross_axis_alignment(CrossAxisAlignment::Center)
-                    .with_spacing(ICON_TEXT_GAP)
+                    .with_spacing(STATUS_DOT_GAP)
+                    .with_child(render_status_dot(status, palette))
                     .with_child(
                         Shrinkable::new(
                             1.,
@@ -2741,6 +2877,13 @@ impl ClaudeThreadsView {
                         )
                         .finish(),
                     )
+                    .finish();
+                let title_line = Flex::row()
+                    .with_main_axis_size(MainAxisSize::Max)
+                    .with_main_axis_alignment(MainAxisAlignment::SpaceBetween)
+                    .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                    .with_spacing(ICON_TEXT_GAP)
+                    .with_child(Shrinkable::new(1., title).finish())
                     .with_child(meta)
                     .finish();
 
@@ -2772,18 +2915,14 @@ impl ClaudeThreadsView {
         if is_renaming || (!can_drop && !is_running) {
             return row;
         }
-        let drop_session_id = session_id.clone();
-        Draggable::new(self.drag_state(format!("thread:{session_id}")), row)
-            .on_drag(|ctx, _, position, _| {
-                ctx.dispatch_typed_action(WorkspaceAction::DragClaudeThread { position });
-            })
-            .on_drop(move |ctx, _, _, _| {
-                ctx.dispatch_typed_action(WorkspaceAction::DropClaudeThread {
-                    session_id: drop_session_id.clone(),
-                    cwd: drop_cwd.clone(),
-                });
-            })
-            .finish()
+        draggable_into_split(
+            self.drag_state(format!("thread:{session_id}")),
+            row,
+            WorkspaceAction::DropClaudeThread {
+                session_id: session_id.clone(),
+                cwd: drop_cwd,
+            },
+        )
     }
 }
 
@@ -2808,10 +2947,78 @@ impl ThreadStatus {
     fn color(self, palette: Palette) -> WarpThemeFill {
         match self {
             Self::Working => palette.working,
-            Self::Blocked => palette.claude,
+            Self::Blocked => palette.blocked,
             Self::Open => palette.sub_text,
         }
     }
+}
+
+/// What the session of the thread is doing, if it's open in a tab.
+fn thread_status(session_id: &str, app: &AppContext) -> Option<ThreadStatus> {
+    CLIAgentSessionsModel::as_ref(app)
+        .session_by_agent_session_id(session_id)
+        .map(|(_, session)| {
+            if matches!(session.status, CLIAgentSessionStatus::Blocked { .. }) {
+                ThreadStatus::Blocked
+            } else if session.is_working_on_prompt() {
+                ThreadStatus::Working
+            } else {
+                ThreadStatus::Open
+            }
+        })
+        .or_else(|| {
+            NativeChatRegistry::as_ref(app)
+                .status(session_id, app)
+                .map(|status| match status {
+                    NativeChatStatus::Working => ThreadStatus::Working,
+                    NativeChatStatus::AwaitingUser => ThreadStatus::Blocked,
+                    NativeChatStatus::Idle => ThreadStatus::Open,
+                })
+        })
+}
+
+/// Whether the thread is open in the focused pane.
+fn is_thread_active(session_id: &str, rows: RowContext<'_>) -> bool {
+    CLIAgentSessionsModel::as_ref(rows.app)
+        .session_by_agent_session_id(session_id)
+        .is_some_and(|(terminal_view_id, _)| Some(terminal_view_id) == rows.active_terminal_id)
+        || rows.active_chat_session_id == Some(session_id)
+}
+
+/// The dot before a thread's title, in the color of its status, or faint while it isn't open;
+/// a working thread's gets a soft halo.
+fn render_status_dot(status: Option<ThreadStatus>, palette: Palette) -> Box<dyn Element> {
+    let color = status.map_or(palette.detail_text, |status| status.color(palette));
+    let dot = ConstrainedBox::new(
+        Container::new(Empty::new().finish())
+            .with_background(color)
+            .with_corner_radius(CornerRadius::with_all(Radius::Percentage(50.)))
+            .finish(),
+    )
+    .with_width(STATUS_DOT_SIZE)
+    .with_height(STATUS_DOT_SIZE)
+    .finish();
+    let slot = Container::new(Align::new(dot).finish())
+        .with_corner_radius(CornerRadius::with_all(Radius::Percentage(50.)));
+    let slot = match status {
+        Some(ThreadStatus::Working) => {
+            slot.with_background(color.with_opacity(STATUS_HALO_OPACITY))
+        }
+        Some(ThreadStatus::Blocked | ThreadStatus::Open) | None => slot,
+    };
+    ConstrainedBox::new(slot.finish())
+        .with_width(STATUS_DOT_SLOT)
+        .with_height(STATUS_DOT_SLOT)
+        .finish()
+}
+
+/// How prominent a row above the threads is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NavRowStyle {
+    /// Always filled, in heavier text.
+    Primary,
+    /// Muted, filled only on hover.
+    Secondary,
 }
 
 fn render_empty_state(rows: RowContext<'_>) -> Box<dyn Element> {
@@ -2913,6 +3120,21 @@ fn render_row_container(
         container = container.with_background(background);
     }
     container.finish()
+}
+
+/// `element`, which dragged onto a pane of the active tab dispatches `drop_action` to open
+/// something split there (see `tab_merge`).
+fn draggable_into_split(
+    state: DraggableState,
+    element: Box<dyn Element>,
+    drop_action: WorkspaceAction,
+) -> Box<dyn Element> {
+    Draggable::new(state, element)
+        .on_drag(|ctx, _, position, _| {
+            ctx.dispatch_typed_action(WorkspaceAction::DragClaudeThread { position });
+        })
+        .on_drop(move |ctx, _, _, _| ctx.dispatch_typed_action(drop_action.clone()))
+        .finish()
 }
 
 /// Small icon button with a tooltip below it.

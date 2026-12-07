@@ -1,6 +1,6 @@
 //! Groups timeline items into the rows a chat transcript shows: a finished turn's work folds into
-//! one "Trabalhou por 1m 3s" group above the final answer, runs of tool calls collapse into one
-//! summary sentence, and every tool call gets a short pt-BR label.
+//! one "1m 3s · 2 comandos · 1 arquivo lido" group above the final answer, runs of tool calls
+//! collapse into one summary sentence, and every tool call gets a short pt-BR label.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -8,7 +8,7 @@ use std::time::SystemTime;
 
 use serde_json::Value;
 
-use crate::timeline::{NoticeKind, TimelineItem, ToolCall, ToolStatus};
+use crate::timeline::{NoticeKind, Question, TimelineItem, ToolCall, ToolStatus};
 
 /// One row of the transcript. Indices point into the `items` given to [`build_rows`].
 #[derive(Debug, Clone, PartialEq)]
@@ -52,7 +52,7 @@ pub struct WorkGroup {
     pub rows: Vec<Row>,
     pub duration_ms: Option<u64>,
     pub is_live: bool,
-    /// "Trabalhou por 1m 3s" or "Trabalhando há 12s".
+    /// "1m 3s · 2 comandos · 1 arquivo lido" once done, "Trabalhando há 12s" while live.
     pub summary: String,
     pub collapsed_by_default: bool,
 }
@@ -314,16 +314,21 @@ fn turn_rows(
             .max()?;
         millis_between(started_at?, finished)
     });
+    let folded_tools: Vec<&ToolCall> = folded
+        .iter()
+        .filter_map(|&index| match &items[index] {
+            TimelineItem::Tool(tool) => Some(tool),
+            _ => None,
+        })
+        .collect();
+    let summary = work_meta_line(duration_ms, &folded_tools);
     rows.push(Row::WorkGroup(WorkGroup {
         id: group_id,
         rows: work_rows(items, &folded),
         items: folded,
         duration_ms,
         is_live: false,
-        summary: match duration_ms {
-            Some(ms) => format!("Trabalhou por {}", format_duration_pt(ms)),
-            None => "Trabalhou".to_owned(),
-        },
+        summary,
         collapsed_by_default: true,
     }));
     rows.extend(
@@ -495,15 +500,30 @@ fn dominant_kind(tools: &[&ToolCall]) -> ToolKind {
 // ---------------------------------------------------------------------------------------------
 // Summaries
 
-/// A pt-BR sentence for a run of tool calls: "Leu 4 arquivos e executou 2 comandos". Names the two
-/// most important kinds in order of appearance and counts the rest as other actions.
-pub fn summarize_tools(tools: &[&ToolCall]) -> String {
-    struct KindCount {
-        kind: ToolKind,
-        calls: usize,
-        paths: HashSet<String>,
-        servers: Vec<String>,
+/// How many kinds a folded work group's line names before counting the rest as other actions.
+const META_LINE_KINDS: usize = 3;
+
+/// Tool calls of one kind among a run's.
+struct KindCount {
+    kind: ToolKind,
+    calls: usize,
+    paths: HashSet<String>,
+    servers: Vec<String>,
+}
+
+impl KindCount {
+    /// Edits count the distinct files they touched, everything else its calls.
+    fn files(&self) -> usize {
+        if self.paths.is_empty() {
+            self.calls
+        } else {
+            self.paths.len()
+        }
     }
+}
+
+/// `tools` tallied by kind, in order of first appearance.
+fn count_kinds(tools: &[&ToolCall]) -> Vec<KindCount> {
     let mut counts: Vec<KindCount> = Vec::new();
     for tool in tools {
         let kind = tool_label(tool).kind;
@@ -530,7 +550,13 @@ pub fn summarize_tools(tools: &[&ToolCall]) -> String {
             count.servers.push(server);
         }
     }
+    counts
+}
 
+/// A pt-BR sentence for a run of tool calls: "Leu 4 arquivos e executou 2 comandos". Names the two
+/// most important kinds in order of appearance and counts the rest as other actions.
+pub fn summarize_tools(tools: &[&ToolCall]) -> String {
+    let counts = count_kinds(tools);
     let mut by_priority: Vec<usize> = (0..counts.len()).collect();
     by_priority.sort_by_key(|&position| counts[position].kind.summary_priority());
     let mut named: Vec<usize> = by_priority.iter().copied().take(2).collect();
@@ -545,12 +571,7 @@ pub fn summarize_tools(tools: &[&ToolCall]) -> String {
         .iter()
         .map(|&position| {
             let count = &counts[position];
-            let files = if count.paths.is_empty() {
-                count.calls
-            } else {
-                count.paths.len()
-            };
-            kind_phrase(count.kind, count.calls, files, &count.servers)
+            kind_phrase(count.kind, count.calls, count.files(), &count.servers)
         })
         .collect();
     if other_calls > 0 {
@@ -560,6 +581,73 @@ pub fn summarize_tools(tools: &[&ToolCall]) -> String {
         ));
     }
     capitalize(&join_pt(&phrases))
+}
+
+/// A folded work group's line: how long the turn took, then what it did, most important first,
+/// like "10s · 2 comandos · 1 arquivo lido". A turn without tool calls reads "Trabalhou por 10s".
+fn work_meta_line(duration_ms: Option<u64>, tools: &[&ToolCall]) -> String {
+    let mut counts = count_kinds(tools);
+    counts.sort_by_key(|count| count.kind.summary_priority());
+    let mut parts: Vec<String> = counts
+        .iter()
+        .take(META_LINE_KINDS)
+        .map(kind_count_phrase)
+        .collect();
+    let other_calls: usize = counts
+        .iter()
+        .skip(META_LINE_KINDS)
+        .map(|count| count.calls)
+        .sum();
+    if other_calls > 0 {
+        parts.push(format!(
+            "{other_calls} {}",
+            plural(other_calls, "outra ação", "outras ações")
+        ));
+    }
+    let duration = duration_ms.map(format_duration_pt);
+    if parts.is_empty() {
+        return match duration {
+            Some(duration) => format!("Trabalhou por {duration}"),
+            None => "Trabalhou".to_owned(),
+        };
+    }
+    duration
+        .into_iter()
+        .chain(parts)
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// A kind's tally as a noun phrase for the meta line: "2 comandos", "1 arquivo lido".
+fn kind_count_phrase(count: &KindCount) -> String {
+    let calls = count.calls;
+    let files = count.files();
+    match count.kind {
+        ToolKind::Read => format!(
+            "{files} {}",
+            plural(files, "arquivo lido", "arquivos lidos")
+        ),
+        ToolKind::Edit => format!(
+            "{files} {}",
+            plural(files, "arquivo editado", "arquivos editados")
+        ),
+        ToolKind::Command => format!("{calls} {}", plural(calls, "comando", "comandos")),
+        ToolKind::Search => format!("{calls} {}", plural(calls, "pesquisa", "pesquisas")),
+        ToolKind::WebSearch => {
+            format!("{calls} {}", plural(calls, "busca na web", "buscas na web"))
+        }
+        ToolKind::WebFetch => format!(
+            "{calls} {}",
+            plural(calls, "página acessada", "páginas acessadas")
+        ),
+        ToolKind::Subagent => format!("{calls} {}", plural(calls, "agente", "agentes")),
+        ToolKind::Todo => "tarefas atualizadas".to_owned(),
+        ToolKind::Question => format!("{calls} {}", plural(calls, "pergunta", "perguntas")),
+        ToolKind::Plan => "plano proposto".to_owned(),
+        ToolKind::Skill => format!("{calls} {}", plural(calls, "skill", "skills")),
+        ToolKind::Integration => join_pt(&count.servers),
+        ToolKind::Other => format!("{calls} {}", plural(calls, "ferramenta", "ferramentas")),
+    }
 }
 
 fn kind_phrase(kind: ToolKind, calls: usize, files: usize, servers: &[String]) -> String {
@@ -908,6 +996,72 @@ pub fn question_answers(tool: &ToolCall) -> Vec<QuestionAnswer> {
     );
     ordered.retain(|answer| !answer.answer.trim().is_empty());
     ordered
+}
+
+/// What precedes the user's own text in an answer that also has picked options.
+const OWN_ANSWER_PREFIX: &str = "Outro: ";
+
+/// The answers a question form sends: `(question, answer)` pairs, in question order, for the
+/// AskUserQuestion reply. A question's answer is its picked labels joined by ", ". Typed text is
+/// the user's own ("Other") answer: it answers every question still without a pick, or, when all
+/// have one, is added to the `active` question as "Outro: …". `selected` holds the indices of the
+/// picked options of each question.
+///
+/// Without typed text every question needs a pick; `Err` holds the first one without.
+pub fn form_question_answers(
+    questions: &[Question],
+    selected: &[Vec<usize>],
+    active: usize,
+    typed: &str,
+) -> Result<Vec<(String, String)>, usize> {
+    let typed = typed.trim();
+    let labels: Vec<Vec<&str>> = questions
+        .iter()
+        .enumerate()
+        .map(|(index, question)| {
+            selected
+                .get(index)
+                .into_iter()
+                .flatten()
+                .filter_map(|&option| question.options.get(option))
+                .map(|option| option.label.as_str())
+                .collect()
+        })
+        .collect();
+    let unanswered: Vec<usize> = labels
+        .iter()
+        .enumerate()
+        .filter(|(_, labels)| labels.is_empty())
+        .map(|(index, _)| index)
+        .collect();
+    if typed.is_empty()
+        && let Some(&first) = unanswered.first()
+    {
+        return Err(first);
+    }
+    let typed_targets = if typed.is_empty() {
+        Vec::new()
+    } else if unanswered.is_empty() {
+        vec![active.min(questions.len().saturating_sub(1))]
+    } else {
+        unanswered
+    };
+    Ok(questions
+        .iter()
+        .zip(labels)
+        .enumerate()
+        .map(|(index, (question, labels))| {
+            let picked = labels.join(", ");
+            let answer = if !typed_targets.contains(&index) {
+                picked
+            } else if picked.is_empty() {
+                typed.to_owned()
+            } else {
+                format!("{picked}, {OWN_ANSWER_PREFIX}{typed}")
+            };
+            (question.question.clone(), answer)
+        })
+        .collect())
 }
 
 /// An answer in a structured result: a string, or a list of picked labels.

@@ -1127,8 +1127,18 @@ fn render_work_group(cx: &RowContext, group: &WorkGroup) -> Box<dyn Element> {
         group.is_live,
     );
     if !expanded || !can_expand {
-        // Folded, the images its tool calls made stay in reach.
-        return with_tool_images(cx, &group.id, header, &tools_at(cx, &group.items));
+        // Folded, the images and artifacts its tool calls made stay in reach.
+        let tools = tools_at(cx, &group.items);
+        let header = with_tool_images(cx, &group.id, header, &tools);
+        let cards = tools::artifact_cards(cx, &tools);
+        if cards.is_empty() {
+            return header;
+        }
+        return Flex::column()
+            .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
+            .with_child(header)
+            .with_children(cards)
+            .finish();
     }
     Flex::column()
         .with_cross_axis_alignment(CrossAxisAlignment::Stretch)

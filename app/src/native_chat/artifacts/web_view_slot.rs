@@ -215,8 +215,11 @@ impl Element for WebViewSlot {
         app: &AppContext,
     ) -> bool {
         // A mouse move is replayed after every frame, so this keeps up with popovers opening and
-        // closing over the slot.
-        if matches!(event.raw_event(), Event::MouseMoved { .. }) {
+        // closing over the slot. Drags count too, so a pane drop preview over the slot shows.
+        if matches!(
+            event.raw_event(),
+            Event::MouseMoved { .. } | Event::LeftMouseDragged { .. }
+        ) {
             self.host.set_covered(self.is_covered(ctx));
         }
         self.child.dispatch_event(event, ctx, app)

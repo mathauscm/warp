@@ -256,13 +256,14 @@ pub fn subtle_icon_button(
     .finish()
 }
 
-/// A borderless footer control: text with an optional leading icon and a chevron, filled on
-/// hover.
-pub fn footer_control(
+/// A borderless control in the composer's bar: text with an optional leading icon and a chevron,
+/// filled on hover. With `label_max_width`, each text part ellipsizes past that width.
+pub fn bar_control(
     look: &Look,
     mouse_state: MouseStateHandle,
     leading: Option<(WarpIcon, ColorU)>,
     parts: Vec<(String, ColorU)>,
+    label_max_width: Option<f32>,
     action: ComposerAction,
 ) -> Box<dyn Element> {
     let look = look.clone();
@@ -276,7 +277,17 @@ pub fn footer_control(
             row.add_child(icon(warp_icon, color, look.sizes.small_icon_size));
         }
         for (text, color) in &parts {
-            row.add_child(look.text(text.clone(), look.sizes.small_font_size, *color));
+            row.add_child(match label_max_width {
+                Some(max_width) => ConstrainedBox::new(
+                    Text::new_inline(text.clone(), look.ui_font, look.sizes.small_font_size)
+                        .with_color(*color)
+                        .with_clip(ClipConfig::ellipsis())
+                        .finish(),
+                )
+                .with_max_width(max_width)
+                .finish(),
+                None => look.text(text.clone(), look.sizes.small_font_size, *color),
+            });
         }
         row.add_child(icon(
             WarpIcon::ChevronDown,

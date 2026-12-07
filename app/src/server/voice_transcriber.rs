@@ -7,6 +7,7 @@ use super::server_api::{ServerApi, TranscribeError};
 use super::team_scope::RequestTeamScope;
 use crate::ai::voice::transcribe::{Provider, TranscribeRequest};
 use crate::voice::transcriber::Transcriber;
+use crate::voice::transcript;
 
 pub struct ServerVoiceTranscriber {
     server_api: Arc<ServerApi>,
@@ -35,7 +36,7 @@ impl Transcriber for ServerVoiceTranscriber {
         };
         let response = self.server_api.transcribe(&request, team_scope).await;
         match response {
-            Ok(response) => Ok(response.text),
+            Ok(response) => Ok(transcript::to_plain_text(&response.text).into_owned()),
             Err(e) => Err(e),
         }
     }
