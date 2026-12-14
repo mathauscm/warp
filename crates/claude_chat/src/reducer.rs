@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
+use crate::history::{is_skill_prompt, parse_slash_command};
 use crate::protocol::{
     AccountInfo, AssistantMessage, CanUseToolRequest, CancelAsyncMessageResponse, CommandLifecycle,
     CompactBoundary, ContentBlock, ContentDelta, ContextUsage, ControlRequestBody, ControlResponse,
@@ -1481,6 +1482,9 @@ impl Conversation {
         }
 
         let text = user.message.content.text();
+        if user.is_meta || is_skill_prompt(&text) {
+            return;
+        }
         if text.trim_start().starts_with(INTERRUPT_MARKER) {
             self.interrupted_this_turn = true;
             self.finish_turn_items(true, now, changes);
@@ -1537,7 +1541,19 @@ impl Conversation {
                 .collect::<Vec<_>>()
                 .join("\n"),
         };
-        let command = self.parse_command(&text);
+        let (text, command) = match parse_slash_command(text.trim()) {
+            Some(command) => {
+                // The CLI echoes a sent command in its own markup, under an id of its own.
+                if self.last_user_command() == Some(&command.name) {
+                    return;
+                }
+                (command.display_text(), Some(command))
+            }
+            None => {
+                let command = self.parse_command(&text);
+                (text, command)
+            }
+        };
         self.insert_item(
             TimelineItem::User(UserMessage {
                 id,
@@ -1548,6 +1564,19 @@ impl Conversation {
             }),
             changes,
         );
+    }
+
+    /// The name of the command the latest user message ran, if it ran one.
+    fn last_user_command(&self) -> Option<&String> {
+        let user = self.items.iter().rev().find_map(|item| match item {
+            TimelineItem::User(user) => Some(user),
+            TimelineItem::Assistant(_)
+            | TimelineItem::Thinking(_)
+            | TimelineItem::Tool(_)
+            | TimelineItem::Notice(_)
+            | TimelineItem::TurnEnd(_) => None,
+        })?;
+        user.command.as_ref().map(|command| &command.name)
     }
 
     fn apply_result(&mut self, result: ResultMessage, now: SystemTime, changes: &mut Changes) {

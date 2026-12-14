@@ -710,6 +710,32 @@ pub fn text_with_tokens(parts: &[MessagePart]) -> (String, Vec<(Range<usize>, To
     (text, tokens)
 }
 
+/// [`text_with_tokens`] for a slash command message: `label` (like `/card`), then the text of its
+/// arguments' `parts`. Also returns the character range of `label`.
+pub fn command_text_with_tokens(
+    label: &str,
+    parts: &[MessagePart],
+) -> (String, Range<usize>, Vec<(Range<usize>, TokenKind)>) {
+    let (args, tokens) = text_with_tokens(parts);
+    let label_range = 0..label.chars().count();
+    let args_trimmed = args.trim();
+    if args_trimmed.is_empty() {
+        return (label.to_owned(), label_range, Vec::new());
+    }
+    let leading = args.chars().count() - args.trim_start().chars().count();
+    let offset = label_range.end + 1;
+    let tokens = tokens
+        .into_iter()
+        .map(|(range, kind)| {
+            (
+                range.start - leading + offset..range.end - leading + offset,
+                kind,
+            )
+        })
+        .collect();
+    (format!("{label} {args_trimmed}"), label_range, tokens)
+}
+
 fn id(kind: TokenKind, number: usize) -> TokenId {
     TokenId { kind, number }
 }

@@ -883,6 +883,9 @@ pub struct UserFrame {
     pub is_replay: bool,
     #[serde(rename = "isSynthetic", deserialize_with = "nullable")]
     pub is_synthetic: bool,
+    /// Set on text the CLI adds for the model alone, like the prompt of a skill the user invoked.
+    #[serde(rename = "isMeta", deserialize_with = "nullable")]
+    pub is_meta: bool,
     /// The tool's structured output; its shape depends on the tool.
     pub tool_use_result: Option<Value>,
     #[serde(deserialize_with = "lenient_default")]

@@ -22,6 +22,8 @@ const MAX_ENCODED_DIR_LEN: usize = 200;
 
 /// The command name used for bash-mode input (`!cmd` typed in the CLI).
 pub const BASH_MODE_COMMAND: &str = "!";
+/// How the CLI starts the prompt it expands a skill command into.
+const SKILL_PROMPT_PREFIX: &str = "Base directory for this skill:";
 
 const INTERRUPTED_MARKER: &str = "[Request interrupted by user";
 const USER_REJECTED_PREFIX: &str = "The user doesn't want to proceed with this tool use";
@@ -1449,11 +1451,12 @@ impl Converter {
             self.interrupted(entry);
             return;
         }
+        if is_skill_prompt(trimmed) {
+            return;
+        }
         if let Some(command) = parse_slash_command(trimmed) {
             self.begin_turn(entry);
-            let text = format!("/{} {}", command.name, command.args)
-                .trim_end()
-                .to_owned();
+            let text = command.display_text();
             self.push_user(entry, text, Vec::new(), Some(command));
             return;
         }
@@ -1839,7 +1842,9 @@ fn extract_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
     Some(&text[start..end])
 }
 
-fn parse_slash_command(text: &str) -> Option<SlashCommandInvocation> {
+/// A slash command as the CLI records it: `<command-name>/card</command-name>` with optional
+/// `<command-args>`.
+pub(crate) fn parse_slash_command(text: &str) -> Option<SlashCommandInvocation> {
     let name = extract_tag(text, "command-name")?
         .trim()
         .trim_start_matches('/');
@@ -1854,6 +1859,11 @@ fn parse_slash_command(text: &str) -> Option<SlashCommandInvocation> {
             .to_owned(),
         output: None,
     })
+}
+
+/// Whether `text` is the prompt the CLI expands a skill command into, which is for the model only.
+pub(crate) fn is_skill_prompt(text: &str) -> bool {
+    text.trim_start().starts_with(SKILL_PROMPT_PREFIX)
 }
 
 fn local_command_output(text: &str) -> Option<String> {

@@ -39,7 +39,13 @@ fn a_working_or_waiting_chat_is_busy() {
 }
 
 #[test]
-fn saved_or_unused_chats_can_show_another_conversation() {
-    assert!(ChatActivity::new(true, false, NativeChatStatus::Idle).can_be_replaced());
+fn only_an_unused_chat_can_show_another_conversation() {
     assert!(ChatActivity::new(false, false, NativeChatStatus::Idle).can_be_replaced());
+}
+
+#[test]
+fn an_idle_conversation_is_never_replaced() {
+    let activity = ChatActivity::new(true, false, NativeChatStatus::Idle);
+    assert_eq!(activity, ChatActivity::Idle);
+    assert!(!activity.can_be_replaced());
 }

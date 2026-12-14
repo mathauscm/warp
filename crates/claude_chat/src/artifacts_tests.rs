@@ -653,3 +653,56 @@ fn artifacts_tool_names_and_card_ids() {
         None
     );
 }
+
+#[test]
+fn artifacts_paths_inside_an_artifact_name_it() {
+    let (_dir, store) = store();
+    let meta = create(&store, "Página");
+    let folder = store.root().join(&meta.id);
+    let id = Some(meta.id.clone());
+
+    assert_eq!(store.artifact_id_for_path(&folder), id);
+    assert_eq!(store.artifact_id_for_path(&folder.join("")), id);
+    assert_eq!(store.artifact_id_for_path(&folder.join("index.html")), id);
+    assert_eq!(
+        store.artifact_id_for_path(&folder.join("versions").join("1.html")),
+        id
+    );
+    assert_eq!(store.artifact_id_for_path(&folder.join("meta.json")), None);
+    assert_eq!(store.artifact_id_for_path(store.root()), None);
+    assert_eq!(
+        store.artifact_id_for_path(&store.root().join("missing1").join("index.html")),
+        None
+    );
+    assert_eq!(
+        store.artifact_id_for_path(Path::new("/elsewhere/index.html")),
+        None
+    );
+
+    let url = format!("file://{}/index.html", folder.display());
+    assert_eq!(store.artifact_id_for_file_url(&url), id);
+    assert_eq!(store.artifact_id_for_file_url(&format!("{url}#topo")), id);
+    assert_eq!(
+        store.artifact_id_for_file_url(&format!("file://localhost{}/", folder.display())),
+        id
+    );
+    assert_eq!(
+        store.artifact_id_for_file_url("https://example.com/index.html"),
+        None
+    );
+}
+
+#[test]
+fn artifacts_file_urls_are_percent_decoded() {
+    let dir = TempDir::new().unwrap();
+    let store = ArtifactStore::new(dir.path().join("my artifacts"));
+    let meta = create(&store, "Com espaço");
+    let url = format!(
+        "file://{}/my%20artifacts/{}/index.html",
+        dir.path().display(),
+        meta.id
+    );
+    assert_eq!(store.artifact_id_for_file_url(&url), Some(meta.id));
+    assert_eq!(percent_decode("a%2"), Some("a%2".to_owned()));
+    assert_eq!(percent_decode("%C3%A9"), Some("é".to_owned()));
+}

@@ -942,7 +942,6 @@ fn render_artifact_card(cx: &RowContext, tool: &ToolCall, meta: &ArtifactMeta) -
         kind_label_pt(meta.kind).to_owned()
     };
     let kind = meta.kind;
-    let open_from_card = open.clone();
     Hoverable::new(cx.view.mouse(&format!("hover:{key}")), move |state| {
         let palette = &style.palette;
         let sizes = &style.sizes;
@@ -988,7 +987,6 @@ fn render_artifact_card(cx: &RowContext, tool: &ToolCall, meta: &ArtifactMeta) -
         let button_font = sizes.small_font_size;
         let button_icon_size = sizes.small_icon_size;
         let radius = sizes.chip_radius;
-        let open = open.clone();
         let button = Hoverable::new(button_mouse, move |state| {
             let accent = palette_for_button.accent.0;
             let background = if state.is_hovered() {
@@ -1021,8 +1019,8 @@ fn render_artifact_card(cx: &RowContext, tool: &ToolCall, meta: &ArtifactMeta) -
             .with_corner_radius(CornerRadius::with_all(Radius::Pixels(radius)))
             .finish()
         })
+        // The card's own click opens the artifact; a second handler here would open it twice.
         .with_cursor(Cursor::PointingHand)
-        .on_click(move |ctx, _, _| ctx.dispatch_typed_action(open.clone()))
         .finish();
         let border = if state.is_hovered() {
             palette.border_strong.0
@@ -1053,6 +1051,6 @@ fn render_artifact_card(cx: &RowContext, tool: &ToolCall, meta: &ArtifactMeta) -
         .finish()
     })
     .with_cursor(Cursor::PointingHand)
-    .on_click(move |ctx, _, _| ctx.dispatch_typed_action(open_from_card.clone()))
+    .on_click(move |ctx, _, _| ctx.dispatch_typed_action(open.clone()))
     .finish()
 }
