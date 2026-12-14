@@ -111,8 +111,8 @@ pub enum TranscriptAction {
     },
     OpenUrl(String),
     OpenArtifact(String),
-    /// Opens a file or folder named in an answer: text in the editor, images in the lightbox, the
-    /// rest in its default app.
+    /// Opens a file or folder named in an answer: an artifact's page or folder in the artifacts
+    /// viewer, text in the editor, images in the lightbox, the rest in its default app.
     OpenPath {
         path: PathBuf,
         kind: PathKind,
@@ -844,6 +844,16 @@ impl TranscriptView {
     }
 
     fn open_path(&mut self, path: &Path, kind: PathKind, ctx: &mut ViewContext<Self>) {
+        // An artifact's source is rarely what's wanted; its page is meant to be seen rendered.
+        if let Some(id) = self
+            .session
+            .as_ref(ctx)
+            .artifacts()
+            .artifact_id_for_path(path)
+        {
+            ctx.emit(TranscriptEvent::OpenArtifact(id));
+            return;
+        }
         let opens_in_editor = match kind {
             PathKind::Code => true,
             PathKind::File => is_supported_code_file(path),
@@ -871,6 +881,25 @@ impl TranscriptView {
             open_lightbox(vec![image], 0, ctx);
         } else {
             ctx.open_file_path(path);
+        }
+    }
+
+    /// Opens a link from an answer: an artifact's `file://` page beside the chat, a local dev
+    /// server in the browser pane, anything else in the default browser.
+    fn open_url(&mut self, url: &str, ctx: &mut ViewContext<Self>) {
+        if let Some(id) = self
+            .session
+            .as_ref(ctx)
+            .artifacts()
+            .artifact_id_for_file_url(url)
+        {
+            ctx.emit(TranscriptEvent::OpenArtifact(id));
+        } else if crate::browser::url::is_local_url(url) {
+            ctx.dispatch_typed_action_deferred(WorkspaceAction::OpenBrowser {
+                url: Some(url.to_owned()),
+            });
+        } else {
+            ctx.open_url(url);
         }
     }
 
@@ -1485,12 +1514,7 @@ impl TypedActionView for TranscriptView {
                 ctx.notify();
             }
             TranscriptAction::Copy { key, text } => self.copy(key.clone(), text.clone(), ctx),
-            TranscriptAction::OpenUrl(url) if crate::browser::url::is_local_url(url) => {
-                ctx.dispatch_typed_action_deferred(WorkspaceAction::OpenBrowser {
-                    url: Some(url.clone()),
-                });
-            }
-            TranscriptAction::OpenUrl(url) => ctx.open_url(url),
+            TranscriptAction::OpenUrl(url) => self.open_url(url, ctx),
             TranscriptAction::OpenPath { path, kind } => self.open_path(path, *kind, ctx),
             TranscriptAction::HoverPath { id, path, hovered } => {
                 self.set_hovered_path(id, path, *hovered, ctx);

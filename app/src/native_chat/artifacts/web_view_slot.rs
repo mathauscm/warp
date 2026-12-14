@@ -21,6 +21,11 @@ use warpui::{
     SizeConstraint,
 };
 
+/// How far inside the slot's edges coverage is probed. A split pane's divider is drawn above the
+/// panes with a resize area reaching a few points into each, which must not count as covering the
+/// slot of a pane beside it.
+const COVER_PROBE_INSET: f32 = 16.;
+
 /// Shared between the view that owns the web view and the [`WebViewSlot`] it renders.
 #[derive(Default)]
 pub struct WebViewHost {
@@ -159,7 +164,7 @@ impl WebViewSlot {
             return false;
         };
         let z_index = origin.z_index();
-        let inset = 2.;
+        let inset = COVER_PROBE_INSET.min(size.x() / 2.).min(size.y() / 2.);
         let xs = [inset, size.x() / 2., size.x() - inset];
         let ys = [inset, size.y() / 2., size.y() - inset];
         xs.iter().any(|x| {

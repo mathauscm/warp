@@ -371,6 +371,32 @@ fn writes_the_text_of_a_layout_with_tokens() {
 }
 
 #[test]
+fn writes_a_command_message_with_its_label_first() {
+    let chars = |text: &str, range: &Range<usize>| -> String {
+        text.chars().skip(range.start).take(range.len()).collect()
+    };
+
+    let layout = message_layout("crie um card para é [Arquivo 1: /tmp/a/b.md] já", 0);
+    let (text, label, tokens) = command_text_with_tokens("/linear", &layout.parts);
+    assert_eq!(text, "/linear crie um card para é [Arquivo 1: b.md] já");
+    assert_eq!(chars(&text, &label), "/linear");
+    assert_eq!(tokens.len(), 1);
+    assert_eq!(chars(&text, &tokens[0].0), "[Arquivo 1: b.md]");
+    assert_eq!(tokens[0].1, TokenKind::File);
+
+    let layout = message_layout("  \n", 0);
+    let (text, label, tokens) = command_text_with_tokens("/approve", &layout.parts);
+    assert_eq!(text, "/approve");
+    assert_eq!(label, 0..8);
+    assert!(tokens.is_empty());
+
+    let layout = message_layout("[Imagem 1] isso", 1);
+    let (text, _, tokens) = command_text_with_tokens("/card", &layout.parts);
+    assert_eq!(text, "/card [Imagem 1] isso");
+    assert_eq!(chars(&text, &tokens[0].0), "[Imagem 1]");
+}
+
+#[test]
 fn keeps_labels_inside_quotes_as_text() {
     let layout = message_layout(
         "> antes eu mandei [Imagem 1] e [Imagem 2]\n\nagora [Imagem 1]",

@@ -509,6 +509,59 @@ fn tolerates_garbage_lines_and_unknown_entries() {
 }
 
 #[test]
+fn shows_a_skill_command_with_its_text_and_hides_its_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("skill.jsonl");
+    let lines = [
+        serde_json::json!({"type": "user", "uuid": "u1", "parentUuid": null, "message": {"role": "user", "content": "<command-message>linear</command-message>\n<command-name>/linear</command-name>\n<command-args>crie um card para o bug do login</command-args>"}}),
+        serde_json::json!({"type": "user", "uuid": "u2", "parentUuid": "u1", "isMeta": true, "message": {"role": "user", "content": [{"type": "text", "text": "Base directory for this skill: /x/linear\n\n# linear\n\nPasso 1"}]}}),
+        serde_json::json!({"type": "user", "uuid": "u3", "parentUuid": "u2", "message": {"role": "user", "content": [{"type": "text", "text": "Base directory for this skill: /x/linear\n\n# linear"}]}}),
+        serde_json::json!({"type": "assistant", "uuid": "a1", "parentUuid": "u3", "message": {"id": "m", "content": [{"type": "text", "text": "feito"}]}}),
+    ];
+    std::fs::write(
+        &path,
+        lines
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    let transcript = load_transcript(&path).unwrap();
+    assert_eq!(
+        describe(&transcript.items),
+        vec![
+            "command linear [crie um card para o bug do login] -> None",
+            "assistant feito",
+            "turn-end success None",
+        ]
+    );
+    let TimelineItem::User(user) = &transcript.items[0] else {
+        panic!("expected the command message");
+    };
+    assert_eq!(user.text, "/linear crie um card para o bug do login");
+}
+
+#[test]
+fn slash_commands_read_as_typed() {
+    let command = |name: &str, args: &str| SlashCommandInvocation {
+        name: name.to_owned(),
+        args: args.to_owned(),
+        output: None,
+    };
+    assert_eq!(command("card", " KIN-1 ").display_text(), "/card KIN-1");
+    assert_eq!(command("approve", "").display_text(), "/approve");
+    assert_eq!(command("approve", "").label(), "/approve");
+    assert_eq!(
+        command(BASH_MODE_COMMAND, "ls -la").display_text(),
+        "!ls -la"
+    );
+    assert_eq!(command(BASH_MODE_COMMAND, "ls").label(), "!");
+    assert!(is_skill_prompt("  Base directory for this skill: /x"));
+    assert!(!is_skill_prompt("o diretório base"));
+}
+
+#[test]
 fn strips_context_tags_and_ansi() {
     assert_eq!(
         strip_context_tags(

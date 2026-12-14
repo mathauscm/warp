@@ -5,6 +5,8 @@ use std::time::SystemTime;
 
 use serde_json::Value;
 
+use crate::history::BASH_MODE_COMMAND;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum TimelineItem {
     User(UserMessage),
@@ -67,6 +69,29 @@ pub struct SlashCommandInvocation {
     pub args: String,
     /// What a local command printed, like `/context`'s report.
     pub output: Option<String>,
+}
+
+impl SlashCommandInvocation {
+    /// The command as typed: `/name`, or `!` for a shell command.
+    pub fn label(&self) -> String {
+        if self.name == BASH_MODE_COMMAND {
+            BASH_MODE_COMMAND.to_owned()
+        } else {
+            format!("/{}", self.name)
+        }
+    }
+
+    /// The whole message as typed, like `/card KIN-123 analisa isso` or `!ls`.
+    pub fn display_text(&self) -> String {
+        let args = self.args.trim();
+        if self.name == BASH_MODE_COMMAND {
+            format!("{BASH_MODE_COMMAND}{args}")
+        } else if args.is_empty() {
+            self.label()
+        } else {
+            format!("{} {args}", self.label())
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -5,11 +5,10 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use claude_chat::attachments::{AttachedFile, split_attached_files};
-use claude_chat::inline::{self, MessageLayout, MessagePart, TokenKind};
+use claude_chat::inline::{self, MessagePart, TokenKind};
 use claude_chat::presentation::{Row, WorkGroup};
 use claude_chat::timeline::{
-    AssistantText, Notice, NoticeKind, SlashCommandInvocation, Thinking, TimelineItem, ToolCall,
-    UserMessage,
+    AssistantText, Notice, NoticeKind, Thinking, TimelineItem, ToolCall, UserMessage,
 };
 use markdown_parser::{FormattedTable, FormattedText, FormattedTextLine};
 use pathfinder_color::ColorU;
@@ -192,19 +191,15 @@ fn render_user_message(cx: &RowContext, message: &UserMessage) -> Box<dyn Elemen
     let sizes = cx.sizes();
     let key = format!("user:{}", message.id);
     let copy_text = match &message.command {
-        Some(command) => format!("/{} {}", command.name, command.args)
-            .trim_end()
-            .to_owned(),
+        Some(command) => command.display_text(),
         None => message.text.clone(),
     };
     let footer_time = message.timestamp.map(|time| format_time(time, cx.now));
-    let (layout, files) = match &message.command {
-        Some(_) => (MessageLayout::default(), Vec::new()),
-        None => {
-            let (body, files) = split_attached_files(&message.text);
-            (inline::message_layout(body, message.images.len()), files)
-        }
-    };
+    let (body, files) = split_attached_files(match &message.command {
+        Some(command) => &command.args,
+        None => &message.text,
+    });
+    let layout = inline::message_layout(body, message.images.len());
 
     let mut column = Flex::column()
         .with_cross_axis_alignment(CrossAxisAlignment::End)
@@ -231,40 +226,54 @@ fn render_user_message(cx: &RowContext, message: &UserMessage) -> Box<dyn Elemen
                 .finish(),
         );
     }
-    let bubble_content = match &message.command {
-        Some(command) => Some(render_command_text(cx, command)),
+    let (text, command_label, tokens) = match &message.command {
+        Some(command) => {
+            let (text, label, tokens) =
+                inline::command_text_with_tokens(&command.label(), &layout.parts);
+            (text, Some(label), tokens)
+        }
         None => {
             let (text, tokens) = inline::text_with_tokens(&layout.parts);
-            (!text.trim().is_empty()).then(|| {
-                // Tinted like the composer's pills, so a sent message reads as it was typed.
-                let token_style = |kind: TokenKind| {
-                    let tint = match kind {
-                        TokenKind::Image => palette.kind_design.0,
-                        TokenKind::File | TokenKind::Mention => palette.accent.0,
-                        TokenKind::Pasted => palette.text_muted.0,
-                    };
-                    TextStyle::new()
-                        .with_foreground_color(palette.text.0)
-                        .with_background_color(ColorU { a: 0x2e, ..tint })
-                        .with_border(TextBorder {
-                            color: ColorU { a: 0x73, ..tint },
-                            radius: 5,
-                            width: 1,
-                            line_height_ratio_override: Some(TOKEN_HEIGHT_PERCENT),
-                        })
-                };
-                Text::new(text, cx.style.ui, sizes.font_size)
-                    .with_color(palette.text.0)
-                    .with_line_height_ratio(sizes.line_height_ratio)
-                    .with_selection_color(palette.selection.0)
-                    .with_highlights(tokens.into_iter().map(|(range, kind)| HighlightedRange {
-                        highlight_indices: range.collect(),
-                        highlight: Highlight::new().with_text_style(token_style(kind)),
-                    }))
-                    .finish()
-            })
+            (text, None, tokens)
         }
     };
+    let bubble_content = (!text.trim().is_empty()).then(|| {
+        // Tinted like the composer's pills, so a sent message reads as it was typed.
+        let pill_style = |tint: ColorU, foreground: ColorU| {
+            TextStyle::new()
+                .with_foreground_color(foreground)
+                .with_background_color(ColorU { a: 0x2e, ..tint })
+                .with_border(TextBorder {
+                    color: ColorU { a: 0x73, ..tint },
+                    radius: 5,
+                    width: 1,
+                    line_height_ratio_override: Some(TOKEN_HEIGHT_PERCENT),
+                })
+        };
+        let token_highlights = tokens.into_iter().map(|(range, kind)| {
+            let tint = match kind {
+                TokenKind::Image => palette.kind_design.0,
+                TokenKind::File | TokenKind::Mention => palette.accent.0,
+                TokenKind::Pasted => palette.text_muted.0,
+            };
+            HighlightedRange {
+                highlight_indices: range.collect(),
+                highlight: Highlight::new().with_text_style(pill_style(tint, palette.text.0)),
+            }
+        });
+        let command_highlight = command_label.map(|range| HighlightedRange {
+            highlight_indices: range.collect(),
+            highlight: Highlight::new()
+                .with_properties(Properties::default().weight(Weight::Semibold))
+                .with_text_style(TextStyle::new().with_foreground_color(palette.accent.0)),
+        });
+        Text::new(text, cx.style.ui, sizes.font_size)
+            .with_color(palette.text.0)
+            .with_line_height_ratio(sizes.line_height_ratio)
+            .with_selection_color(palette.selection.0)
+            .with_highlights(command_highlight.into_iter().chain(token_highlights))
+            .finish()
+    });
     if let Some(content) = bubble_content {
         let content = text_cursor_region(cx, &format!("ibeam:{key}"), content);
         let bubble = Container::new(content)
@@ -386,38 +395,6 @@ fn render_attachment_chips(
         is_empty = false;
     }
     ((!is_empty).then(|| row.finish()), expanded)
-}
-
-fn render_command_text(cx: &RowContext, command: &SlashCommandInvocation) -> Box<dyn Element> {
-    let palette = cx.palette();
-    let sizes = cx.sizes();
-    let mut row = Flex::row()
-        .with_cross_axis_alignment(CrossAxisAlignment::Center)
-        .with_main_axis_size(MainAxisSize::Min)
-        .with_spacing(6.)
-        .with_child(
-            Text::new(
-                format!("/{}", command.name),
-                cx.style.mono,
-                sizes.code_font_size,
-            )
-            .with_color(palette.accent.0)
-            .with_style(Properties::default().weight(Weight::Medium))
-            .finish(),
-        );
-    if !command.args.trim().is_empty() {
-        row.add_child(
-            Shrinkable::new(
-                1.,
-                Text::new(command.args.trim().to_owned(), cx.style.ui, sizes.font_size)
-                    .with_color(palette.text.0)
-                    .with_selection_color(palette.selection.0)
-                    .finish(),
-            )
-            .finish(),
-        );
-    }
-    row.finish()
 }
 
 /// What a local slash command like `/context` printed, folded under its chip.

@@ -59,12 +59,14 @@ impl ChatActivity {
         }
     }
 
-    /// Whether the pane can show another conversation instead without losing anything: the
-    /// conversation shown is saved and nothing is running or typed.
+    /// Whether the pane can show another conversation instead without losing anything. Only a
+    /// chat that never sent a message: swapping a chat out ends its Claude process, and an idle
+    /// conversation's process can still be running background tasks or about to take a queued
+    /// turn, which the status doesn't reflect.
     pub fn can_be_replaced(self) -> bool {
         match self {
-            Self::Unused | Self::Idle => true,
-            Self::Drafting | Self::Busy => false,
+            Self::Unused => true,
+            Self::Idle | Self::Drafting | Self::Busy => false,
         }
     }
 }

@@ -34,8 +34,8 @@ use vec1::Vec1;
 use warpui_core::fonts::GlyphId;
 use warpui_core::platform::LineStyle;
 use warpui_core::text_layout::{
-    CaretPosition, ClipConfig, Glyph, Line, Run, StyleAndFont, TextAlignment, TextBorder,
-    TextFrame, TextStyle,
+    BORDERED_TEXT_KERNING, CaretPosition, ClipConfig, Glyph, Line, Run, StyleAndFont,
+    TextAlignment, TextBorder, TextFrame, TextStyle,
 };
 
 use super::fonts::FontDB;
@@ -597,7 +597,7 @@ fn create_attributed_string(
                     attributed_string.set_attribute(
                         kerning_range,
                         kCTKernAttributeName,
-                        &CFNumber::from(6.),
+                        &CFNumber::from(BORDERED_TEXT_KERNING),
                     );
                 }
 
@@ -606,7 +606,7 @@ fn create_attributed_string(
                     attributed_string.set_attribute(
                         kerning_range,
                         kCTKernAttributeName,
-                        &CFNumber::from(6.),
+                        &CFNumber::from(BORDERED_TEXT_KERNING),
                     );
                 }
             }

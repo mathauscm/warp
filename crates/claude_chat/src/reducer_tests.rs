@@ -1232,3 +1232,56 @@ fn an_assumed_permission_mode_shows_until_the_cli_reports_another() {
         Some("plan")
     );
 }
+
+#[test]
+fn skill_commands_show_once_without_their_prompt() {
+    let now = start_time();
+    let mut conversation = Conversation::new(None);
+    conversation.apply_initialize_response(&InitializeResponse::default());
+    conversation.push_local_user_message("u1", "/card KIN-123 analisa isso", Vec::new(), now);
+
+    // The CLI echoes the command in its markup and adds the skill's prompt for the model.
+    apply_json(
+        &mut conversation,
+        json!({"type": "user", "uuid": "echo", "isReplay": true, "message": {"role": "user", "content": "<command-message>card</command-message>\n<command-name>/card</command-name>\n<command-args>KIN-123 analisa isso</command-args>"}}),
+        now,
+    );
+    apply_json(
+        &mut conversation,
+        json!({"type": "user", "uuid": "meta", "isMeta": true, "message": {"role": "user", "content": [{"type": "text", "text": "Base directory for this skill: /x/card\n\n# card"}]}}),
+        now,
+    );
+    apply_json(
+        &mut conversation,
+        json!({"type": "user", "uuid": "meta2", "message": {"role": "user", "content": [{"type": "text", "text": "Base directory for this skill: /x/card\n\n# card"}]}}),
+        now,
+    );
+
+    let users: Vec<&UserMessage> = conversation
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            TimelineItem::User(user) => Some(user),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(users.len(), 1);
+    let command = users[0].command.as_ref().unwrap();
+    assert_eq!(
+        (command.name.as_str(), command.args.as_str()),
+        ("card", "KIN-123 analisa isso")
+    );
+    assert_eq!(command.display_text(), "/card KIN-123 analisa isso");
+
+    // A command run from elsewhere shows as one, not as its markup.
+    apply_json(
+        &mut conversation,
+        json!({"type": "user", "uuid": "other", "message": {"role": "user", "content": "<command-message>linear</command-message>\n<command-name>/linear</command-name>\n<command-args>crie um card</command-args>"}}),
+        now,
+    );
+    let Some(TimelineItem::User(last)) = conversation.items().last() else {
+        panic!("expected a user message");
+    };
+    assert_eq!(last.text, "/linear crie um card");
+    assert_eq!(last.command.as_ref().unwrap().name, "linear");
+}

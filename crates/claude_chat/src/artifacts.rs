@@ -7,7 +7,7 @@
 
 use std::fs;
 use std::io::{ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
@@ -261,6 +261,26 @@ impl ArtifactStore {
         Ok(self.dir(id)?.join(INDEX_FILE))
     }
 
+    /// The id of the existing artifact whose folder `path` is, or holding the HTML page `path`
+    /// names (its `index.html` or an earlier version).
+    pub fn artifact_id_for_path(&self, path: &Path) -> Option<String> {
+        let id = artifact_id_under(&self.root, path).or_else(|| {
+            // Paths in answers may go through a symlink (like `/tmp`) the root doesn't, or back.
+            let root = fs::canonicalize(&self.root).ok()?;
+            let path = fs::canonicalize(path).ok()?;
+            artifact_id_under(&root, &path)
+        })?;
+        self.get(&id).map(|meta| meta.id)
+    }
+
+    /// [`Self::artifact_id_for_path`] for a `file://` URL.
+    pub fn artifact_id_for_file_url(&self, url: &str) -> Option<String> {
+        let rest = url.strip_prefix("file://")?;
+        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+        let path = rest.split(['?', '#']).next().unwrap_or_default();
+        self.artifact_id_for_path(Path::new(&percent_decode(path)?))
+    }
+
     pub fn thumbnail_path(&self, id: &str) -> Result<PathBuf> {
         Ok(self.dir(id)?.join(THUMBNAIL_FILE))
     }
@@ -330,6 +350,53 @@ fn new_id() -> String {
 }
 
 /// Ids come from Claude's tool input, so they must never be able to escape the store root.
+/// The artifact id `path` points at under `root`, by its components alone.
+fn artifact_id_under(root: &Path, path: &Path) -> Option<String> {
+    let mut components = path.strip_prefix(root).ok()?.components();
+    let Some(Component::Normal(id)) = components.next() else {
+        return None;
+    };
+    let id = id.to_str().filter(|id| is_valid_id(id))?;
+    let is_page = match components.next_back() {
+        None => true,
+        Some(Component::Normal(name)) => Path::new(name)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("html") || extension.eq_ignore_ascii_case("htm")
+            }),
+        Some(
+            Component::Prefix(_) | Component::RootDir | Component::CurDir | Component::ParentDir,
+        ) => false,
+    };
+    is_page.then(|| id.to_owned())
+}
+
+/// `%XX` escapes in a URL path decoded; `None` when they don't make UTF-8.
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let escaped = (bytes[index] == b'%')
+            .then(|| bytes.get(index + 1..index + 3))
+            .flatten()
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match escaped {
+            Some(byte) => {
+                decoded.push(byte);
+                index += 3;
+            }
+            None => {
+                decoded.push(bytes[index]);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
 fn is_valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_ID_LEN

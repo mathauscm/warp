@@ -1,10 +1,10 @@
 //! Where native chats open, and the chats that close on their own.
 //!
-//! A conversation opens in the most recently used tab holding a lone chat that can show another
-//! conversation without losing anything (see [`ChatActivity::can_be_replaced`]), so navigating
-//! threads doesn't pile up tabs. A chat that's working, or has unsent text, keeps its tab and the
-//! conversation opens in a new one. Chats in a split stay where they are. A chat that never sent
-//! anything closes once its tab is left.
+//! A conversation opens where it's already shown, else in the most recently used tab holding a
+//! lone chat that never sent anything (see [`ChatActivity::can_be_replaced`]), else in a new tab.
+//! A conversation already started keeps its tab, since swapping it out would end its Claude
+//! process. Chats in a split stay where they are. A chat that never sent anything closes once its
+//! tab is left.
 
 use std::collections::HashMap;
 use std::sync::Arc;

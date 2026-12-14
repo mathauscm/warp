@@ -573,6 +573,10 @@ pub struct TextStyle {
     pub hyperlink_id: Option<i32>,
 }
 
+/// Extra advance macOS layout gives the glyph before a bordered run and the run's last glyph, so
+/// the border box doesn't touch the text around it.
+pub const BORDERED_TEXT_KERNING: f32 = 6.;
+
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub struct TextBorder {
     pub color: ColorU,
@@ -1240,8 +1244,9 @@ impl Line {
                 // horizontal extent is taken from the actually-drawn glyph span
                 // (`visible_left`/`visible_right`) rather than the full run width, so a
                 // partially-truncated run does not paint a background past its visible
-                // glyphs (or behind an ellipsis). The extra `block_padding` shift
-                // accounts for kerning when bordering is turned on.
+                // glyphs (or behind an ellipsis). The box is centered on the glyphs: on macOS
+                // the run's last glyph carries `BORDERED_TEXT_KERNING` of trailing space,
+                // which is split evenly between both sides instead of padding only the right.
                 let rect_top = origin.y() + first_glyph.position_along_baseline.y()
                     - ((baseline_position_fn)(ComputeBaselinePositionArgs {
                         font_cache,
@@ -1250,17 +1255,29 @@ impl Line {
                         baseline_ratio: self.baseline_ratio,
                         ascent: self.ascent,
                         descent: self.descent,
-                    }) + 2. * block_padding);
+                    }) + block_padding);
+                let trailing_kerning = if cfg!(target_os = "macos") && run.styles.border.is_some() {
+                    BORDERED_TEXT_KERNING
+                } else {
+                    0.
+                };
+                let horizontal_padding = block_padding.max(trailing_kerning / 2.);
                 let text_rect = RectF::new(
-                    vec2f(visible_left - 2. * block_padding, rect_top),
+                    vec2f(visible_left - horizontal_padding, rect_top),
                     vec2f(
-                        (visible_right - visible_left) + 2. * block_padding,
+                        (visible_right - trailing_kerning - visible_left) + 2. * horizontal_padding,
                         font_cache.line_height(self.font_size, line_height_ratio)
                             + 2. * block_padding,
                     ),
                 );
 
-                let Some(clipped_rect) = text_rect.intersection(visible_bounds) else {
+                // The padding may reach past the text's bounds, as for a pill starting a line;
+                // clipping it there would leave the glyphs touching the box's edge.
+                let paint_bounds = RectF::new(
+                    visible_bounds.origin() - vec2f(horizontal_padding, 0.),
+                    visible_bounds.size() + vec2f(2. * horizontal_padding, 0.),
+                );
+                let Some(clipped_rect) = text_rect.intersection(paint_bounds) else {
                     // If there is no intersection, there's no need to paint the rect
                     // (as it won't be visible).
                     return;
