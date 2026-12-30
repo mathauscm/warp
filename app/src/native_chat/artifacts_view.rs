@@ -229,6 +229,12 @@ impl ArtifactsView {
     }
 
     pub fn open(&mut self, id: String, ctx: &mut ViewContext<Self>) {
+        if !picolas_webview::SUPPORTED
+            && let Some(path) = self.html_path(&id)
+        {
+            ctx.open_url(&file_url(&path));
+            return;
+        }
         let meta = self.store.get(&id);
         self.set_title(
             meta.as_ref()

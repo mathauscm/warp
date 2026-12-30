@@ -70,8 +70,15 @@ use crate::util::bindings::CustomAction;
 use crate::util::openable_file_type::is_supported_code_file;
 use crate::workspace::WorkspaceAction;
 
-/// SF Mono under the names macOS knows it by.
-const INLINE_CODE_FONTS: [&str; 3] = [".AppleSystemUIFontMonospaced", ".SF NS Mono", "SF Mono"];
+/// SF Mono under the names macOS knows it by, then its closest matches on Linux.
+const INLINE_CODE_FONTS: [&str; 6] = [
+    ".AppleSystemUIFontMonospaced",
+    ".SF NS Mono",
+    "SF Mono",
+    "Adwaita Mono",
+    "JetBrains Mono",
+    "Noto Sans Mono",
+];
 const COPIED_FEEDBACK: Duration = Duration::from_millis(1500);
 const APP_ICON: &str = "bundled/png/picolas-icon.png";
 const EMPTY_STATE_ICON_SIZE: f32 = 96.;

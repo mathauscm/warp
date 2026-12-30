@@ -231,7 +231,8 @@ impl ClaudeChatFont {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::System => "Sistema (SF Pro)",
+            Self::System if cfg!(target_os = "macos") => "Sistema (SF Pro)",
+            Self::System => "Sistema",
             Self::Warp => "Mesma do Warp",
         }
     }
