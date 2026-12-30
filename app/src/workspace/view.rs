@@ -13562,6 +13562,12 @@ impl Workspace {
     /// Opens `artifact_id` in the artifacts pane of the active tab. Without one, opens the viewer
     /// split to the right of the focused chat, else in the artifacts tab.
     fn open_artifact_beside_chat(&mut self, artifact_id: String, ctx: &mut ViewContext<Self>) {
+        if !picolas_webview::SUPPORTED
+            && let Some(url) = crate::native_chat::artifacts::artifact_file_url(&artifact_id)
+        {
+            ctx.open_url(&url);
+            return;
+        }
         let active_group = self.active_tab_pane_group().clone();
         let in_active_tab = {
             let pane_group = active_group.as_ref(ctx);
@@ -13601,6 +13607,12 @@ impl Workspace {
     /// tab.
     fn open_browser(&mut self, url: Option<String>, ctx: &mut ViewContext<Self>) {
         let url = url.map(|url| crate::browser::url::browsable(&url));
+        if !picolas_webview::SUPPORTED
+            && let Some(url) = &url
+        {
+            ctx.open_url(url);
+            return;
+        }
         let chat_dirs = self
             .active_tab_pane_group()
             .as_ref(ctx)

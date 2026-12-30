@@ -14,6 +14,9 @@ mod stub;
 #[cfg(not(target_os = "macos"))]
 pub use stub::{ParentView, WebView};
 
+/// Whether this platform can show web views. Where it can't, pages open in the system browser.
+pub const SUPPORTED: bool = cfg!(target_os = "macos");
+
 /// What a browsing web view (see `WebView::new_browser`) reports. Delivered synchronously from
 /// AppKit callbacks, possibly in the middle of a call into the web view, so handlers should only
 /// queue the event.

@@ -371,6 +371,10 @@ impl BrowserView {
     }
 
     fn navigate(&mut self, url: String, ctx: &mut ViewContext<Self>) {
+        if !picolas_webview::SUPPORTED {
+            ctx.open_url(&url);
+            return;
+        }
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
