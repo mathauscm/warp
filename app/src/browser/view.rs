@@ -26,10 +26,12 @@ use warpui::{
 };
 
 use super::BrowserContext;
+use super::external::open_in_browser;
 use super::launch::{
     DevServerConfig, LAUNCH_FILE, LaunchFile, create_launch_file, launch_file_path,
     read_launch_file,
 };
+use super::pdf::{PdfDocument, PdfPages, pdf_path};
 use super::server::{ServerEvent, ServerProcess, port_answers};
 use super::tabs::active_after_close;
 use super::url::{display_url, normalize_input};
@@ -113,6 +115,8 @@ struct Tab {
     /// A URL to load once the tab's web view exists.
     pending_url: Option<String>,
     state: NavigationState,
+    /// The PDF the tab shows when there's no web view to do it.
+    pdf: Option<PdfPages>,
     /// The last load failure: the page and why.
     error: Option<(Option<String>, String)>,
 }
@@ -120,7 +124,7 @@ struct Tab {
 impl Tab {
     /// Whether the tab shows the start page.
     fn is_blank(&self) -> bool {
-        !self.host.has_web_view() && self.pending_url.is_none()
+        !self.host.has_web_view() && self.pending_url.is_none() && self.state.url.is_none()
     }
 
     fn url(&self) -> Option<&str> {
@@ -342,6 +346,7 @@ impl BrowserView {
             slot_id: format!("browser-web-view:{}:{id}", ctx.view_id()),
             pending_url: None,
             state: NavigationState::default(),
+            pdf: None,
             error: None,
         });
         self.select_tab_index(self.tabs.len() - 1, ctx);
@@ -364,6 +369,9 @@ impl BrowserView {
         let tab = self.tabs.remove(index);
         tab.host.with(|web_view| web_view.release_focus());
         tab.host.set(None);
+        if let Some(pdf) = &tab.pdf {
+            pdf.release(ctx);
+        }
         match next {
             Some(active) => self.select_tab_index(active, ctx),
             None => self.close(ctx),
@@ -372,7 +380,10 @@ impl BrowserView {
 
     fn navigate(&mut self, url: String, ctx: &mut ViewContext<Self>) {
         if !picolas_webview::SUPPORTED {
-            ctx.open_url(&url);
+            match pdf_path(&url) {
+                Some(path) => self.open_pdf(url, path, ctx),
+                None => ctx.open_url(&url),
+            }
             return;
         }
         let Some(tab) = self.tabs.get_mut(self.active) else {
@@ -387,6 +398,48 @@ impl BrowserView {
         self.focus_page(ctx);
         self.watch_next_frame(ctx);
         ctx.notify();
+    }
+
+    /// Shows the PDF at `path` in the current tab.
+    fn open_pdf(&mut self, url: String, path: PathBuf, ctx: &mut ViewContext<Self>) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let tab_id = tab.id;
+        if let Some(pdf) = tab.pdf.take() {
+            pdf.release(ctx);
+        }
+        tab.error = None;
+        tab.state = NavigationState {
+            title: path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned()),
+            url: Some(url.clone()),
+            loading: true,
+            ..Default::default()
+        };
+        self.sync_address(true, ctx);
+        self.update_title(ctx);
+        self.focus_page(ctx);
+        ctx.notify();
+        ctx.spawn(
+            blocking::unblock(move || PdfDocument::open(&path)),
+            move |me, opened, ctx| {
+                let Some(tab) = me
+                    .tabs
+                    .iter_mut()
+                    .find(|tab| tab.id == tab_id && tab.state.url.as_ref() == Some(&url))
+                else {
+                    return;
+                };
+                tab.state.loading = false;
+                match opened {
+                    Ok(document) => tab.pdf = Some(PdfPages::new(document)),
+                    Err(message) => tab.error = Some((Some(url), message)),
+                }
+                ctx.notify();
+            },
+        );
     }
 
     fn focus_page(&mut self, ctx: &mut ViewContext<Self>) {
@@ -879,6 +932,9 @@ impl View for BrowserView {
             column.add_child(render_error_bar(url.as_deref(), message, look));
         }
         let body = match tab {
+            Some(Tab { pdf: Some(pdf), .. }) => {
+                pdf.render(look.palette.border_strong.0, look.palette.text_faint.0)
+            }
             Some(tab) if !tab.is_blank() => WebViewSlot::new(
                 tab.host.clone(),
                 &tab.slot_id,
@@ -1804,6 +1860,12 @@ impl TypedActionView for BrowserView {
                 self.with_active_web_view(|web_view| web_view.go_forward())
             }
             BrowserViewAction::Reload => {
+                if !picolas_webview::SUPPORTED {
+                    if let Some(url) = self.tabs.get(self.active).and_then(Tab::url) {
+                        self.navigate(url.to_owned(), ctx);
+                    }
+                    return;
+                }
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     tab.error = None;
                 }
@@ -1815,7 +1877,10 @@ impl TypedActionView for BrowserView {
             }
             BrowserViewAction::OpenInSystemBrowser => {
                 if let Some(url) = self.tabs.get(self.active).and_then(Tab::url) {
-                    ctx.open_url(url);
+                    match pdf_path(url) {
+                        Some(path) => open_in_browser(path, ctx),
+                        None => ctx.open_url(url),
+                    }
                 }
             }
             BrowserViewAction::StartServer(key) => self.start_server(key, ctx),
@@ -1857,6 +1922,9 @@ impl BackingView for BrowserView {
     fn close(&mut self, ctx: &mut ViewContext<Self>) {
         for tab in &self.tabs {
             tab.host.set(None);
+            if let Some(pdf) = &tab.pdf {
+                pdf.release(ctx);
+            }
         }
         ctx.emit(BrowserViewEvent::Pane(PaneEvent::Close));
     }

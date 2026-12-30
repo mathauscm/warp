@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use crate::codex::{unified_diff_hunks, unwrap_shell};
 use crate::history::{LoadedTranscript, parse_timestamp};
+use crate::shell;
 use crate::timeline::{
     AssistantText, Notice, NoticeKind, Thinking, TimelineItem, ToolCall, ToolResult, ToolStatus,
     TurnSummary, UserMessage,
@@ -392,7 +393,12 @@ impl Builder {
         if text.is_empty() {
             return;
         }
-        if self.first_prompt.is_none() {
+        let command = shell::parse_message(&text);
+        let text = match &command {
+            Some(command) => command.display_text(),
+            None => text,
+        };
+        if self.first_prompt.is_none() && command.is_none() {
             self.first_prompt = Some(text.clone());
         }
         let id = self.id("user");
@@ -400,7 +406,7 @@ impl Builder {
             id,
             text,
             images: Vec::new(),
-            command: None,
+            command,
             timestamp,
         }));
     }
@@ -411,6 +417,7 @@ impl Builder {
         }
         self.items.push(TimelineItem::Assistant(AssistantText {
             id,
+            uuid: None,
             markdown,
             is_streaming: false,
             parent_tool_use_id: None,

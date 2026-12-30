@@ -880,6 +880,10 @@ pub enum WorkspaceAction {
         snapshot: Box<crate::native_chat::ClaudeChatPaneSnapshot>,
         group: Option<String>,
     },
+    /// Opens a chat split to the right of the focused pane.
+    OpenClaudeChatBeside {
+        snapshot: Box<crate::native_chat::ClaudeChatPaneSnapshot>,
+    },
     /// Open the gallery of local artifacts, or an artifact in it.
     OpenArtifacts {
         artifact_id: Option<String>,
@@ -1215,6 +1219,7 @@ impl WorkspaceAction {
             | OpenClaudeChat { .. }
             | OpenClaudeWorkspaceChat { .. }
             | OpenClaudeChatSnapshot { .. }
+            | OpenClaudeChatBeside { .. }
             | OpenArtifacts { .. }
             | OpenBrowser { .. }
             | ToggleClaudeThreadsPanel

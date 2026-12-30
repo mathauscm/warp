@@ -12,6 +12,8 @@ use anyhow::Context as _;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
+use crate::protocol::is_login_error;
+use crate::shell;
 use crate::timeline::{
     AssistantText, ImageAttachment, Notice, NoticeKind, SlashCommandInvocation, Thinking,
     TimelineItem, TodoItem, TodoStatus, ToolCall, ToolResult, ToolStatus, TurnSummary, UserMessage,
@@ -114,6 +116,16 @@ impl Default for LoadOptions {
             include_subagents: true,
             max_items: None,
         }
+    }
+}
+
+/// Drops what came after the answer that ends in the entry `uuid`, like the CLI does for a fork.
+pub fn truncate_after_answer(items: &mut Vec<TimelineItem>, uuid: &str) {
+    let answer = items.iter().rposition(
+        |item| matches!(item, TimelineItem::Assistant(text) if text.uuid.as_deref() == Some(uuid)),
+    );
+    if let Some(answer) = answer {
+        items.truncate(answer + 1);
     }
 }
 
@@ -1221,7 +1233,12 @@ impl Converter {
         }
         if entry.raw.is_api_error_message {
             let text = content_text(message.get("content"));
-            self.push_notice(&entry.uuid, NoticeKind::Error(text));
+            let kind = if is_login_error(&text) {
+                NoticeKind::LoginRequired
+            } else {
+                NoticeKind::Error(text)
+            };
+            self.push_notice(&entry.uuid, kind);
             self.turn.failed = true;
             self.touch(entry);
             return;
@@ -1249,7 +1266,7 @@ impl Converter {
                 Some("text") => {
                     let text = take_string(&mut block, "text");
                     if !text.trim().is_empty() {
-                        self.assistant_text(id, &message_id, text, timestamp);
+                        self.assistant_text(id, &entry.uuid, &message_id, text, timestamp);
                     }
                 }
                 Some("thinking") => {
@@ -1275,6 +1292,7 @@ impl Converter {
     fn assistant_text(
         &mut self,
         id: String,
+        uuid: &str,
         message_id: &str,
         text: String,
         timestamp: Option<SystemTime>,
@@ -1284,10 +1302,12 @@ impl Converter {
         {
             previous.markdown.push_str("\n\n");
             previous.markdown.push_str(&text);
+            previous.uuid = Some(uuid.to_owned());
             return;
         }
         self.push(TimelineItem::Assistant(AssistantText {
             id,
+            uuid: Some(uuid.to_owned()),
             markdown: text,
             is_streaming: false,
             parent_tool_use_id: self.subagent_parent.clone(),
@@ -1464,30 +1484,13 @@ impl Converter {
             self.attach_command_output(entry, output);
             return;
         }
-        if let Some(command) = extract_tag(trimmed, "bash-input") {
+        if let Some(command) = shell::parse_message(trimmed) {
             self.begin_turn(entry);
-            let command = command.trim().to_owned();
-            self.push_user(
-                entry,
-                format!("{BASH_MODE_COMMAND}{command}"),
-                Vec::new(),
-                Some(SlashCommandInvocation {
-                    name: BASH_MODE_COMMAND.to_owned(),
-                    args: command,
-                    output: None,
-                }),
-            );
+            self.push_user(entry, command.display_text(), Vec::new(), Some(command));
             return;
         }
         if trimmed.starts_with("<bash-stdout>") || trimmed.starts_with("<bash-stderr>") {
-            let output = ["bash-stdout", "bash-stderr"]
-                .iter()
-                .filter_map(|tag| extract_tag(trimmed, tag))
-                .map(str::trim)
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n");
-            self.attach_command_output(entry, clean_output(&output));
+            self.attach_command_output(entry, shell::parse_output(trimmed));
             return;
         }
         if trimmed.starts_with("<task-notification>") {
@@ -1832,7 +1835,7 @@ fn image_attachment(block: &Value) -> Option<ImageAttachment> {
     }
 }
 
-fn extract_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+pub(crate) fn extract_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
     let start = text.find(&open)? + open.len();
@@ -1880,7 +1883,7 @@ fn local_command_output(text: &str) -> Option<String> {
     Some(clean_output(&output))
 }
 
-fn clean_output(output: &str) -> String {
+pub(crate) fn clean_output(output: &str) -> String {
     if output.contains('\u{1b}') {
         strip_ansi(output)
     } else {

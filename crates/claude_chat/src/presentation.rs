@@ -275,7 +275,7 @@ fn turn_rows(
         matches!(
             &items[index],
             TimelineItem::Notice(notice)
-                if matches!(notice.kind, NoticeKind::Interrupted | NoticeKind::Error(_))
+                if matches!(notice.kind, NoticeKind::Interrupted | NoticeKind::Error(_) | NoticeKind::LoginRequired)
         )
     });
     let failed = has_failure_notice || end.is_some_and(|end| end.is_error);
@@ -382,7 +382,9 @@ fn is_pinned(item: &TimelineItem) -> bool {
             NoticeKind::Compacted { .. }
             | NoticeKind::CompactSummary(_)
             | NoticeKind::Interrupted
-            | NoticeKind::Error(_) => true,
+            | NoticeKind::Error(_)
+            | NoticeKind::LoginRequired
+            | NoticeKind::ForkedFrom(_) => true,
             NoticeKind::Info(_) => false,
         },
         TimelineItem::User(_)
@@ -1002,66 +1004,38 @@ pub fn question_answers(tool: &ToolCall) -> Vec<QuestionAnswer> {
 const OWN_ANSWER_PREFIX: &str = "Outro: ";
 
 /// The answers a question form sends: `(question, answer)` pairs, in question order, for the
-/// AskUserQuestion reply. A question's answer is its picked labels joined by ", ". Typed text is
-/// the user's own ("Other") answer: it answers every question still without a pick, or, when all
-/// have one, is added to the `active` question as "Outro: …". `selected` holds the indices of the
-/// picked options of each question.
+/// AskUserQuestion reply. A question's answer is its picked labels joined by ", ", then the user's
+/// own text, as "Outro: …" when it follows picks. `selected` holds the indices of the picked
+/// options of each question, and `typed` the user's own text for each.
 ///
-/// Without typed text every question needs a pick; `Err` holds the first one without.
+/// Every question needs a pick or text; `Err` holds the first one without.
 pub fn form_question_answers(
     questions: &[Question],
     selected: &[Vec<usize>],
-    active: usize,
-    typed: &str,
+    typed: &[String],
 ) -> Result<Vec<(String, String)>, usize> {
-    let typed = typed.trim();
-    let labels: Vec<Vec<&str>> = questions
+    questions
         .iter()
         .enumerate()
         .map(|(index, question)| {
-            selected
+            let picked = selected
                 .get(index)
                 .into_iter()
                 .flatten()
                 .filter_map(|&option| question.options.get(option))
                 .map(|option| option.label.as_str())
-                .collect()
-        })
-        .collect();
-    let unanswered: Vec<usize> = labels
-        .iter()
-        .enumerate()
-        .filter(|(_, labels)| labels.is_empty())
-        .map(|(index, _)| index)
-        .collect();
-    if typed.is_empty()
-        && let Some(&first) = unanswered.first()
-    {
-        return Err(first);
-    }
-    let typed_targets = if typed.is_empty() {
-        Vec::new()
-    } else if unanswered.is_empty() {
-        vec![active.min(questions.len().saturating_sub(1))]
-    } else {
-        unanswered
-    };
-    Ok(questions
-        .iter()
-        .zip(labels)
-        .enumerate()
-        .map(|(index, (question, labels))| {
-            let picked = labels.join(", ");
-            let answer = if !typed_targets.contains(&index) {
-                picked
-            } else if picked.is_empty() {
-                typed.to_owned()
-            } else {
-                format!("{picked}, {OWN_ANSWER_PREFIX}{typed}")
+                .collect::<Vec<_>>()
+                .join(", ");
+            let typed = typed.get(index).map(|typed| typed.trim()).unwrap_or("");
+            let answer = match (picked.is_empty(), typed.is_empty()) {
+                (true, true) => return Err(index),
+                (false, true) => picked,
+                (true, false) => typed.to_owned(),
+                (false, false) => format!("{picked}, {OWN_ANSWER_PREFIX}{typed}"),
             };
-            (question.question.clone(), answer)
+            Ok((question.question.clone(), answer))
         })
-        .collect())
+        .collect()
 }
 
 /// An answer in a structured result: a string, or a list of picked labels.

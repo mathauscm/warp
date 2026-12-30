@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 
 use claude_chat::attachments::{AttachedFile, AttachmentKind};
 use claude_chat::presentation::QuestionAnswer;
-
 use markdown_parser::{FormattedText, Hyperlink};
 use pathfinder_color::ColorU;
 use pathfinder_geometry::vector::{Vector2F, vec2f};
@@ -13,7 +12,8 @@ use warpui::elements::{
     Border, ChildAnchor, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment, DropShadow,
     Flex, FormattedTextElement, Highlight, HighlightedRange, Hoverable, MainAxisSize,
     MouseStateHandle, OffsetPositioning, ParentAnchor, ParentElement, ParentOffsetBounds,
-    PartialClickableElement, Point, Radius, SelectableElement, Shrinkable, Stack, Text,
+    PartialClickableElement, Point, Radius, SavePosition, SelectableElement, Shrinkable, Stack,
+    Text,
 };
 use warpui::event::DispatchedEvent;
 use warpui::platform::Cursor;
@@ -137,10 +137,7 @@ pub(super) fn prose_with_chips(
         for chip in chips.iter().filter(|chip| chip.line == index) {
             let id = chip_position_id(key, chip);
             let path = chip.path.clone();
-            let open = TranscriptAction::OpenPath {
-                path: chip.path.clone(),
-                kind: chip.kind,
-            };
+            let open = open_action(chip.path.clone(), chip.kind, &id);
             handlers = handlers
                 .with_hoverable_char_range(
                     chip.chars.clone(),
@@ -322,18 +319,34 @@ pub(super) fn attached_file_chip(
     file: &AttachedFile,
 ) -> Box<dyn Element> {
     let kind = attachment_path_kind(file.kind);
-    pill(
+    let position_id = format!("native_chat_file:{}:{key}", cx.view.position_id);
+    let pill = pill(
         cx,
         cx.view.mouse(&format!("file:{key}")),
         attachment_icon(file.kind).into(),
         chip_tint(cx.palette(), kind),
         file.name.clone(),
         file.path.clone(),
-        Some(TranscriptAction::OpenPath {
-            path: PathBuf::from(&file.path),
-            kind,
-        }),
-    )
+        Some(open_action(PathBuf::from(&file.path), kind, &position_id)),
+    );
+    SavePosition::new(pill, &position_id).finish()
+}
+
+/// What clicking a path drawn at the saved position `anchor` does.
+fn open_action(path: PathBuf, kind: PathKind, anchor: &str) -> TranscriptAction {
+    match kind {
+        PathKind::Pdf => TranscriptAction::OpenPdfMenu {
+            path,
+            anchor: anchor.to_owned(),
+        },
+        PathKind::Folder
+        | PathKind::Image
+        | PathKind::Video
+        | PathKind::Audio
+        | PathKind::Code
+        | PathKind::Archive
+        | PathKind::File => TranscriptAction::OpenPath { path, kind },
+    }
 }
 
 /// How an attachment opens, by its kind.

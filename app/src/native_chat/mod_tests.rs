@@ -31,3 +31,22 @@ fn chat_workspace_round_trips_through_json() {
     let without_dirs: ChatWorkspace = serde_json::from_str(r#"{"id":"w1","name":"K"}"#).unwrap();
     assert!(without_dirs.extra_dirs.is_empty());
 }
+
+#[test]
+fn fork_titles_do_not_pile_up() {
+    let fork = |title: &str, kind| {
+        ChatFork {
+            session_id: "s1".to_owned(),
+            at: None,
+            title: title.to_owned(),
+            kind,
+        }
+        .chat_title()
+    };
+    assert_eq!(fork("Teste", ForkKind::Branch), "Teste (fork)");
+    assert_eq!(fork("Teste (fork)", ForkKind::Branch), "Teste (fork)");
+    assert_eq!(
+        fork("Teste (fork)", ForkKind::SideChat),
+        "Teste (chat lateral)"
+    );
+}

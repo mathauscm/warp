@@ -63,16 +63,20 @@ fn args_carry_session_options() {
     config.fork_session = true;
     config.extra_args = vec!["--name".to_owned(), "Chat".to_owned()];
     let args = config.args();
-    assert!(!args.contains(&"--session-id".to_owned()));
     assert!(args.ends_with(&[
         "--resume".to_owned(),
         "old-id".to_owned(),
         "--resume-session-at".to_owned(),
         "msg-uuid".to_owned(),
+        "--session-id".to_owned(),
+        "new-id".to_owned(),
         "--fork-session".to_owned(),
         "--name".to_owned(),
         "Chat".to_owned(),
     ]));
+
+    config.fork_session = false;
+    assert!(!config.args().contains(&"--session-id".to_owned()));
 }
 
 #[test]

@@ -10,17 +10,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
-use crate::history::{is_skill_prompt, parse_slash_command};
+use crate::history::{BASH_MODE_COMMAND, is_skill_prompt, parse_slash_command};
 use crate::protocol::{
-    AccountInfo, AssistantMessage, CanUseToolRequest, CancelAsyncMessageResponse, CommandLifecycle,
-    CompactBoundary, ContentBlock, ContentDelta, ContextUsage, ControlRequestBody, ControlResponse,
-    FileSuggestionsResponse, INTERRUPT_MARKER, IncomingRequest, InitializeResponse,
-    InterruptResponse, McpAuthenticateResponse, McpServerStatus, McpStatusResponse, MessageContent,
-    ModelInfo, RateLimitEvent, RemoteControlResponse, ResultMessage, RewindFilesResponse,
-    SlashCommand, StdoutMessage, StreamEvent, StreamEventMessage, SystemInit, SystemMessage,
-    SystemStatus, UsageResponse, UsageWindow, UserFrame, control_request_line,
-    local_command_stdout,
+    AUTHENTICATION_FAILED, AccountInfo, AssistantMessage, CanUseToolRequest,
+    CancelAsyncMessageResponse, CommandLifecycle, CompactBoundary, ContentBlock, ContentDelta,
+    ContextUsage, ControlRequestBody, ControlResponse, FileSuggestionsResponse, INTERRUPT_MARKER,
+    IncomingRequest, InitializeResponse, InterruptResponse, McpAuthenticateResponse,
+    McpServerStatus, McpStatusResponse, MessageContent, ModelInfo, RateLimitEvent,
+    RemoteControlResponse, ResultMessage, RewindFilesResponse, SlashCommand, StdoutMessage,
+    StreamEvent, StreamEventMessage, SystemInit, SystemMessage, SystemStatus, UsageResponse,
+    UsageWindow, UserFrame, control_request_line, is_login_error, local_command_stdout,
 };
+use crate::shell;
 use crate::timeline::{
     AssistantText, ImageAttachment, Notice, NoticeKind, PendingRequest, PendingRequestKind,
     Question, QuestionOption, SlashCommandInvocation, Thinking, TimelineItem, TodoItem, TodoStatus,
@@ -217,6 +218,8 @@ pub struct Conversation {
     turn_running: bool,
     /// Our user messages that haven't finished their turn yet.
     outstanding: Vec<String>,
+    /// The messages of the shell commands still running, which the app runs itself.
+    running_shells: HashSet<String>,
     working_since: Option<SystemTime>,
     hidden: HashSet<String>,
     /// The user message the CLI is processing (`command_lifecycle` `started`).
@@ -263,6 +266,7 @@ impl Conversation {
             compacting: false,
             turn_running: false,
             outstanding: Vec::new(),
+            running_shells: HashSet::new(),
             working_since: None,
             hidden: HashSet::new(),
             current_command: None,
@@ -427,11 +431,12 @@ impl Conversation {
         let mut changes = Changes::default();
         let status = self.status();
         if !self.index_by_id.contains_key(uuid) && !self.is_queued(uuid) {
+            let (text, command) = self.parse_user_text(text.to_owned());
             let message = UserMessage {
                 id: uuid.to_owned(),
-                text: text.to_owned(),
+                text,
                 images,
-                command: self.parse_command(text),
+                command,
                 timestamp: Some(now),
             };
             let is_busy = matches!(
@@ -451,6 +456,57 @@ impl Conversation {
         {
             self.outstanding.push(uuid.to_owned());
         }
+        self.finish(status, now, &mut changes);
+        changes.0
+    }
+
+    /// Shows the shell command the user just ran. Its output goes to the CLI in a message with the
+    /// same `uuid` once it ends.
+    pub fn start_shell_command(
+        &mut self,
+        uuid: &str,
+        command: &str,
+        now: SystemTime,
+    ) -> Vec<ConversationChange> {
+        let mut changes = Changes::default();
+        let status = self.status();
+        let command = SlashCommandInvocation {
+            name: BASH_MODE_COMMAND.to_owned(),
+            args: command.to_owned(),
+            output: Some(String::new()),
+        };
+        self.running_shells.insert(uuid.to_owned());
+        self.insert_item(
+            TimelineItem::User(UserMessage {
+                id: uuid.to_owned(),
+                text: command.display_text(),
+                images: Vec::new(),
+                command: Some(command),
+                timestamp: Some(now),
+            }),
+            &mut changes,
+        );
+        self.finish(status, now, &mut changes);
+        changes.0
+    }
+
+    /// Replaces the output shown under the shell command `uuid`.
+    pub fn set_shell_output(&mut self, uuid: &str, output: String) -> Vec<ConversationChange> {
+        let mut changes = Changes::default();
+        self.with_item(uuid, &mut changes, |item| {
+            if let TimelineItem::User(user) = item
+                && let Some(command) = &mut user.command
+            {
+                command.output = Some(output);
+            }
+        });
+        changes.0
+    }
+
+    pub fn finish_shell_command(&mut self, uuid: &str, now: SystemTime) -> Vec<ConversationChange> {
+        let mut changes = Changes::default();
+        let status = self.status();
+        self.running_shells.remove(uuid);
         self.finish(status, now, &mut changes);
         changes.0
     }
@@ -478,6 +534,71 @@ impl Conversation {
         self.queued.retain(|message| message.id != uuid);
         self.remove_item(uuid, &mut changes);
         self.finish(status, now, &mut changes);
+        changes.0
+    }
+
+    /// Says at the end of the timeline that the conversation continues a copy of another.
+    pub fn note_fork(&mut self, title: String) -> Vec<ConversationChange> {
+        let mut changes = Changes::default();
+        self.push_notice(NoticeKind::ForkedFrom(title), &mut changes);
+        changes.0
+    }
+
+    /// Whether the latest turn didn't run for lack of a login.
+    pub fn needs_login(&self) -> bool {
+        self.items
+            .iter()
+            .rev()
+            .find(|item| !matches!(item, TimelineItem::TurnEnd(_)))
+            .is_some_and(|item| {
+                matches!(
+                    item,
+                    TimelineItem::Notice(Notice {
+                        kind: NoticeKind::LoginRequired,
+                        ..
+                    })
+                )
+            })
+    }
+
+    pub fn clear_login_notice(&mut self) -> Vec<ConversationChange> {
+        let mut changes = Changes::default();
+        let notice = self.items.iter().rev().find_map(|item| match item {
+            TimelineItem::Notice(notice) if notice.kind == NoticeKind::LoginRequired => {
+                Some(notice.id.clone())
+            }
+            TimelineItem::User(_)
+            | TimelineItem::Assistant(_)
+            | TimelineItem::Thinking(_)
+            | TimelineItem::Tool(_)
+            | TimelineItem::Notice(_)
+            | TimelineItem::TurnEnd(_) => None,
+        });
+        if let Some(id) = notice {
+            self.remove_item(&id, &mut changes);
+        }
+        changes.0
+    }
+
+    /// Takes the message `uuid` whose turn failed out of the timeline, with the failure, to send
+    /// it again. Does nothing when Claude got to answer some of it.
+    pub fn remove_failed_turn(&mut self, uuid: &str) -> Vec<ConversationChange> {
+        let mut changes = Changes::default();
+        let Some(start) = self.index_of(uuid) else {
+            return changes.0;
+        };
+        let has_answer = self.items[start + 1..]
+            .iter()
+            .any(|item| !matches!(item, TimelineItem::Notice(_) | TimelineItem::TurnEnd(_)));
+        if !has_answer {
+            let ids: Vec<String> = self.items[start..]
+                .iter()
+                .map(|item| item.id().to_owned())
+                .collect();
+            for id in ids.iter().rev() {
+                self.remove_item(id, &mut changes);
+            }
+        }
         changes.0
     }
 
@@ -1031,6 +1152,7 @@ impl Conversation {
                         self.insert_item(
                             TimelineItem::Assistant(AssistantText {
                                 id: block_id.clone(),
+                                uuid: None,
                                 markdown: text,
                                 is_streaming: true,
                                 parent_tool_use_id: parent.clone(),
@@ -1172,6 +1294,10 @@ impl Conversation {
         now: SystemTime,
         changes: &mut Changes,
     ) {
+        if assistant.error.as_deref() == Some(AUTHENTICATION_FAILED) {
+            self.push_login_notice(changes);
+            return;
+        }
         if assistant.is_synthetic() || assistant.local_command_source.is_some() {
             self.apply_local_command_reply(assistant, changes);
             return;
@@ -1189,6 +1315,7 @@ impl Conversation {
 
         let message_id = assistant.message.id.clone();
         let parent = assistant.parent_tool_use_id.clone();
+        let uuid = assistant.uuid.clone();
         for block in assistant.message.content {
             match block {
                 ContentBlock::Text { text } => {
@@ -1200,6 +1327,7 @@ impl Conversation {
                                         existing.markdown = text;
                                     }
                                     existing.is_streaming = false;
+                                    existing.uuid = uuid.clone();
                                 }
                             });
                         }
@@ -1208,6 +1336,7 @@ impl Conversation {
                             self.insert_item(
                                 TimelineItem::Assistant(AssistantText {
                                     id,
+                                    uuid: uuid.clone(),
                                     markdown: text,
                                     is_streaming: false,
                                     parent_tool_use_id: parent.clone(),
@@ -1549,10 +1678,7 @@ impl Conversation {
                 }
                 (command.display_text(), Some(command))
             }
-            None => {
-                let command = self.parse_command(&text);
-                (text, command)
-            }
+            None => self.parse_user_text(text),
         };
         self.insert_item(
             TimelineItem::User(UserMessage {
@@ -1667,7 +1793,11 @@ impl Conversation {
                         .filter(|text| !text.is_empty())
                         .unwrap_or_else(|| result.subtype.clone())
                 };
-                self.push_notice(NoticeKind::Error(message), changes);
+                if is_login_error(&message) {
+                    self.push_login_notice(changes);
+                } else {
+                    self.push_notice(NoticeKind::Error(message), changes);
+                }
             }
             let id = match result.uuid {
                 Some(uuid) if !self.index_by_id.contains_key(&uuid) => uuid,
@@ -1934,6 +2064,17 @@ impl Conversation {
 
     // --- helpers ------------------------------------------------------------------------------
 
+    /// A message's text as typed, and the command it ran, if any.
+    fn parse_user_text(&self, text: String) -> (String, Option<SlashCommandInvocation>) {
+        match shell::parse_message(&text) {
+            Some(command) => (command.display_text(), Some(command)),
+            None => {
+                let command = self.parse_command(&text);
+                (text, command)
+            }
+        }
+    }
+
     /// A `/name args` message, when `name` is a known command (or any name before the command
     /// list is known).
     fn parse_command(&self, text: &str) -> Option<SlashCommandInvocation> {
@@ -2005,7 +2146,10 @@ impl Conversation {
         changes: &mut Changes,
     ) {
         let working = self.exited.is_none()
-            && (self.turn_running || !self.outstanding.is_empty() || self.compacting);
+            && (self.turn_running
+                || !self.outstanding.is_empty()
+                || !self.running_shells.is_empty()
+                || self.compacting);
         if working {
             self.working_since.get_or_insert(now);
         } else {
@@ -2024,6 +2168,20 @@ impl Conversation {
     fn push_notice(&mut self, kind: NoticeKind, changes: &mut Changes) {
         let id = self.next_local_id("notice");
         self.insert_item(TimelineItem::Notice(Notice { id, kind }), changes);
+    }
+
+    /// The CLI reports a missing login twice, in the answer and in the turn's result.
+    fn push_login_notice(&mut self, changes: &mut Changes) {
+        let is_shown = matches!(
+            self.items.last(),
+            Some(TimelineItem::Notice(Notice {
+                kind: NoticeKind::LoginRequired,
+                ..
+            }))
+        );
+        if !is_shown {
+            self.push_notice(NoticeKind::LoginRequired, changes);
+        }
     }
 
     fn insert_item(&mut self, item: TimelineItem, changes: &mut Changes) {

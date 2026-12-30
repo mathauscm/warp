@@ -229,15 +229,28 @@ pub fn token_remnant(old: &str, new: &str) -> Option<(TokenId, Range<usize>)> {
         return None;
     }
     let deleted = prefix..old.len() - suffix;
-    find_tokens(old).into_iter().find_map(|token| {
-        let Range { start, end } = token.range;
-        let overlaps = deleted.start < end && deleted.end > start;
-        let is_whole = deleted.start <= start && deleted.end >= end;
-        (overlaps && !is_whole).then(|| {
-            let remnant = start.min(deleted.start)..deleted.start + end.saturating_sub(deleted.end);
-            (token.id, remnant)
+    let tokens = find_tokens(old);
+    let cut_by = |deleted: &Range<usize>| {
+        tokens.iter().find(|token| {
+            let Range { start, end } = token.range;
+            let overlaps = deleted.start < end && deleted.end > start;
+            let is_whole = deleted.start <= start && deleted.end >= end;
+            overlaps && !is_whole
         })
-    })
+    };
+    let cut = cut_by(&deleted)?;
+    // Tokens start alike, so deleting one beside another can read as cutting into both.
+    let deletes_whole_tokens = tokens.iter().any(|token| {
+        let start = token.range.start;
+        let shifted = start..start + deleted.len();
+        start <= prefix && old.get(shifted.end..) == new.get(start..) && cut_by(&shifted).is_none()
+    });
+    if deletes_whole_tokens {
+        return None;
+    }
+    let Range { start, end } = cut.range;
+    let remnant = start.min(deleted.start)..deleted.start + end.saturating_sub(deleted.end);
+    Some((cut.id, remnant))
 }
 
 /// Where a selection goes so that neither end is inside one of `tokens`, or `None` when it's
@@ -299,6 +312,10 @@ pub fn move_insertion_out_of_token(
     let token = tokens
         .iter()
         .find(|token| token.range.start < prefix && prefix < token.range.end)?;
+    // Tokens start alike, so one inserted right before another can read as inserted inside it.
+    if new.ends_with(&old[token.range.start..]) {
+        return None;
+    }
     let end = token.range.end;
     let fixed = format!("{}{inserted}{}", &old[..end], &old[end..]);
     Some((fixed, end + inserted.len()))

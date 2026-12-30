@@ -126,7 +126,7 @@ pub struct SpawnConfig {
     pub fork_session: bool,
     /// With `resume`, drop everything after this message uuid.
     pub resume_session_at: Option<String>,
-    /// The id for a new session, so its transcript file is known before the first turn.
+    /// The id for a new or forked session, so its transcript file is known before the first turn.
     pub session_id: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -194,6 +194,8 @@ impl SpawnConfig {
                 flag("--resume", &self.resume);
                 flag("--resume-session-at", &self.resume_session_at);
                 if self.fork_session {
+                    // The only case where the CLI takes both ids.
+                    flag("--session-id", &self.session_id);
                     args.push("--fork-session".to_owned());
                 }
             }

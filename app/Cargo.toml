@@ -113,6 +113,7 @@ futures.workspace = true
 fuzzy_match.workspace = true
 getset.workspace = true
 handlebars.workspace = true
+hayro.workspace = true
 hex.workspace = true
 http.workspace = true
 http_client.workspace = true

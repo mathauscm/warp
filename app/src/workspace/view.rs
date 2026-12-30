@@ -13609,6 +13609,7 @@ impl Workspace {
         let url = url.map(|url| crate::browser::url::browsable(&url));
         if !picolas_webview::SUPPORTED
             && let Some(url) = &url
+            && crate::browser::pdf::pdf_path(url).is_none()
         {
             ctx.open_url(url);
             return;
@@ -25195,6 +25196,8 @@ impl TypedActionView for Workspace {
                         model: None,
                         draft: draft.clone(),
                         artifact_kind: artifact_kind.clone(),
+                        fork: None,
+                        mention: None,
                     },
                     group.as_deref(),
                     ctx,
@@ -25215,6 +25218,8 @@ impl TypedActionView for Workspace {
                         model: None,
                         draft: None,
                         artifact_kind: None,
+                        fork: None,
+                        mention: None,
                     },
                     group.as_deref(),
                     ctx,
@@ -25222,6 +25227,9 @@ impl TypedActionView for Workspace {
             }
             OpenClaudeChatSnapshot { snapshot, group } => {
                 self.open_claude_chat((**snapshot).clone(), group.as_deref(), ctx);
+            }
+            OpenClaudeChatBeside { snapshot } => {
+                self.open_claude_chat_beside((**snapshot).clone(), ctx);
             }
             CloseClaudeChat { session_id } => self.close_claude_chat(session_id, ctx),
             OpenArtifacts { artifact_id } => self.open_artifacts(artifact_id.clone(), ctx),

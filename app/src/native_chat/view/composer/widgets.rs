@@ -126,15 +126,15 @@ pub fn button(
         let palette = &look.palette;
         let hovered = state.is_hovered();
         let (background, text_color, border) = match kind {
-            ButtonKind::Primary => (
-                Some(if hovered {
+            // Bordered like the secondary kind, so a button can go from one to the other in place.
+            ButtonKind::Primary => {
+                let accent = if hovered {
                     with_alpha(palette.accent.0, 0xe6)
                 } else {
                     palette.accent.0
-                }),
-                palette.on_accent.0,
-                None,
-            ),
+                };
+                (Some(accent), palette.on_accent.0, Some(accent))
+            }
             ButtonKind::Secondary => (
                 Some(if hovered {
                     palette.surface_hover.0

@@ -683,3 +683,47 @@ fn test_scroll_position_clamp() {
         });
     });
 }
+
+#[test]
+fn test_scrolling_between_invalidation_and_layout() {
+    App::test((), |mut app| async move {
+        let app = &mut app;
+        let mut heights = vec![100.; 10];
+        heights.push(5000.);
+        let last = heights.len() - 1;
+        let (_window_id, view) = app.add_window(WindowStyle::NotStealFocus, |ctx| {
+            TestView::new(heights, ctx)
+        });
+        view.update(app, |view, ctx| {
+            view.list_state
+                .scroll_to_with_offset(last, 2000.0.into_pixels());
+            ctx.notify();
+        });
+
+        for (delta, expected) in [(-50., 1950.), (30., 1980.)] {
+            view.update(app, |view, ctx| {
+                view.list_state.invalidate_height_for_index(last);
+                view.list_state.scroll_by(delta.into_pixels());
+                ctx.notify();
+            });
+            view.read(app, |view, _| {
+                assert_eq!(view.list_state.get_scroll_index(), last);
+                assert_eq!(view.list_state.get_scroll_offset(), expected.into_pixels());
+            });
+        }
+
+        // The same while the item is also growing, and with an item added after it.
+        view.update(app, |view, ctx| {
+            view.set_height(last, 5200.);
+            view.heights.push(40.);
+            view.list_state.invalidate_height_for_index(last);
+            view.list_state.add_item();
+            view.list_state.scroll_by((-80.).into_pixels());
+            ctx.notify();
+        });
+        view.read(app, |view, _| {
+            assert_eq!(view.list_state.get_scroll_index(), last);
+            assert_eq!(view.list_state.get_scroll_offset(), 1900.0.into_pixels());
+        });
+    });
+}

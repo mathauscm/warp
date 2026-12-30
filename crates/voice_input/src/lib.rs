@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
+use audio::{ChunkBuffer, LevelMeter};
 use base64::Engine;
 use cpal::traits::{DeviceTrait, HostTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, StreamConfig, SupportedStreamConfig};
@@ -20,8 +21,6 @@ use warpui_core::r#async::SpawnedFutureHandle;
 use warpui_core::event::KeyState;
 use warpui_core::platform::MicrophoneAccessState;
 use warpui_core::{Entity, ModelContext, SingletonEntity};
-
-use audio::ChunkBuffer;
 
 /// Mono samples per resampler pass, independent of the device's callback size.
 const CHUNK_SIZE: usize = 1024;
@@ -352,6 +351,7 @@ where
 /// The audio of a session: mono samples waiting for the resampler, and the 16 kHz result.
 pub struct Recording {
     pending: Mutex<ChunkBuffer>,
+    meter: Mutex<LevelMeter>,
     resampling: Mutex<Resampling>,
 }
 
@@ -381,6 +381,7 @@ impl Recording {
         .map_err(|e| anyhow::anyhow!("Resampler construction failed: {e}"))?;
         Ok(Self {
             pending: Mutex::new(ChunkBuffer::new(CHUNK_SIZE)),
+            meter: Mutex::new(LevelMeter::new(input_sample_rate)),
             resampling: Mutex::new(Resampling {
                 resampler,
                 ratio,
@@ -391,6 +392,7 @@ impl Recording {
 
     /// Queues mono samples, in the order the device delivered them.
     fn push(&self, samples: &[f32]) {
+        self.meter.lock().push(samples);
         self.pending.lock().push(samples);
     }
 
@@ -543,6 +545,15 @@ impl VoiceInput {
 
     pub fn start_time(&self) -> Option<instant::Instant> {
         self.voice_session_start
+    }
+
+    /// How loud the latest audio of the session being recorded was, from 0 (silence) to 1, up to
+    /// `count` moments in order.
+    pub fn latest_levels(&self, count: usize) -> Vec<f32> {
+        match &self.state {
+            VoiceInputState::Listening { recording, .. } => recording.meter.lock().latest(count),
+            VoiceInputState::Idle | VoiceInputState::Transcribing => Vec::new(),
+        }
     }
 
     pub fn set_transcribing_active(&mut self, active: bool) {

@@ -97,6 +97,8 @@ impl SlashCommandInvocation {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AssistantText {
     pub id: String,
+    /// The transcript entry the text ends in, which a fork can branch off from.
+    pub uuid: Option<String>,
     pub markdown: String,
     pub is_streaming: bool,
     pub parent_tool_use_id: Option<String>,
@@ -168,6 +170,10 @@ pub enum NoticeKind {
     CompactSummary(String),
     Interrupted,
     Error(String),
+    /// Claude Code has no valid login, so the turn didn't run.
+    LoginRequired,
+    /// The conversation continues a copy of the one with this title.
+    ForkedFrom(String),
     /// Something to show as a muted line, like a hook's or a local command's output.
     Info(String),
 }

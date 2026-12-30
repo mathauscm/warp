@@ -204,6 +204,14 @@ impl WebView {
     pub fn load_url(&self, url: &str) -> Result<()> {
         let ns_url = NSURL::URLWithString(&NSString::from_str(url))
             .with_context(|| format!("invalid URL: {url}"))?;
+        if url.starts_with("file://") {
+            // SAFETY: the URL is a valid file URL.
+            unsafe {
+                self.web_view
+                    .loadFileURL_allowingReadAccessToURL(&ns_url, &ns_url)
+            };
+            return Ok(());
+        }
         let request = NSURLRequest::requestWithURL(&ns_url);
         // SAFETY: loading a request built from a valid URL.
         unsafe { self.web_view.loadRequest(&request) };

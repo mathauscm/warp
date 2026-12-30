@@ -311,9 +311,7 @@ impl<T: 'static> List<T> {
                 (list_state.render_fn)(index + cursor_start.0, list_state.scroll_top, app);
             let element_size = element.layout(child_constraint, ctx, app);
 
-            measured_items.push(ListItem {
-                height: Some(element_size.y().into_pixels()),
-            });
+            measured_items.push(ListItem::measured(element_size.y().into_pixels()));
             children.push(element);
 
             // If this is the first item, the element could only be partially in the viewport.
@@ -529,9 +527,7 @@ impl<T: 'static> Element for List<T> {
                         let mut element =
                             (list_state.render_fn)(index + start_index, list_state.scroll_top, app);
                         let element_size = element.layout(child_constraint, ctx, app);
-                        new_items.push(ListItem {
-                            height: Some(element_size.y().into_pixels()),
-                        });
+                        new_items.push(ListItem::measured(element_size.y().into_pixels()));
                         cursor.next();
                     }
                     new_items.push_tree(cursor.suffix());
@@ -692,6 +688,25 @@ impl<T: 'static> NewScrollableElement for List<T> {
 struct ListItem {
     /// Whether this element has been laid out and painted.
     height: Option<Pixels>,
+    /// The height last measured, which stands in for `height` while that's invalidated, so
+    /// scrolling before the next layout doesn't lose its place.
+    last_height: Option<Pixels>,
+}
+
+impl ListItem {
+    fn unmeasured() -> Self {
+        Self {
+            height: None,
+            last_height: None,
+        }
+    }
+
+    fn measured(height: Pixels) -> Self {
+        Self {
+            height: Some(height),
+            last_height: Some(height),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -702,17 +717,19 @@ struct LayoutSummary {
     count: usize,
     // Number of items that have been measured.
     measured_count: usize,
+    // Number of items that count towards `height`: the measured and the invalidated ones.
+    known_count: usize,
 }
 
 impl sum_tree::Item for ListItem {
     type Summary = LayoutSummary;
 
     fn summary(&self) -> Self::Summary {
-        let height = self.height;
         LayoutSummary {
-            height: height.unwrap_or_default(),
+            height: self.last_height.unwrap_or_default(),
             count: 1,
-            measured_count: height.is_some() as usize,
+            measured_count: self.height.is_some() as usize,
+            known_count: self.last_height.is_some() as usize,
         }
     }
 }
@@ -722,6 +739,7 @@ impl AddAssign<&LayoutSummary> for LayoutSummary {
         self.height += rhs.height;
         self.count += rhs.count;
         self.measured_count += rhs.measured_count;
+        self.known_count += rhs.known_count;
     }
 }
 
@@ -732,6 +750,12 @@ struct Height(OrderedFloat<Pixels>);
 impl From<Pixels> for Height {
     fn from(value: Pixels) -> Self {
         Self(OrderedFloat(value))
+    }
+}
+
+impl<'a> sum_tree::Dimension<'a, LayoutSummary> for LayoutSummary {
+    fn add_summary(&mut self, summary: &'a LayoutSummary) {
+        *self += summary;
     }
 }
 
@@ -848,43 +872,28 @@ impl<T> ListStateInner<T> {
     /// Converts an absolute pixel position from the top into a (item_index, offset) scroll position.
     /// This handles both measured and unmeasured regions of the list.
     fn absolute_pixels_to_scroll_offset(&self, absolute_pixels: Pixels) -> ScrollOffset {
-        // If we're scrolling to something that hasn't been measured, we determine which
-        // item to scroll to based on the average height of the measured items. We can't
-        // seek into the sum tree because the sum tree only has the height of _measured_ items
-        // and we still want to scroll to an approximate position in the list instead of just to the end.
-        // If the new position is within the measured range, we can directly seek into the sum tree
-        // to get an exact location to scroll to.
-        let approximate_item = (absolute_pixels / self.average_height_per_measured_item()).as_f32();
-        let approximate_item = approximate_item.min(self.content.summary().count as f32);
-
-        let approximate_scroll_item = approximate_item.floor() as usize;
-        let approximate_scroll_offset =
-            (approximate_item.fract()).into_pixels() * self.average_height_per_measured_item();
-
-        if approximate_scroll_item > self.last_measured_index {
-            ScrollOffset {
-                list_item_index: Count(approximate_scroll_item),
-                offset_from_start: approximate_scroll_offset,
-            }
-        } else {
-            let new_scroll_item = {
-                let mut cursor = self.content.cursor::<Height, Count>();
-                cursor.seek(&Height(absolute_pixels.into()), sum_tree::SeekBias::Right);
-                *cursor.start()
+        let (item_index, item_top, known_before) = {
+            let mut cursor = self.content.cursor::<Height, LayoutSummary>();
+            cursor.seek(&Height(absolute_pixels.into()), sum_tree::SeekBias::Right);
+            let before = cursor.start();
+            (before.count, before.height, before.known_count)
+        };
+        if item_index == known_before && item_index < self.content.summary().count {
+            return ScrollOffset {
+                list_item_index: Count(item_index),
+                offset_from_start: absolute_pixels - item_top,
             };
+        }
 
-            let height = {
-                let mut cursor = self.content.cursor::<Count, Height>();
-                cursor.seek(&new_scroll_item, sum_tree::SeekBias::Right);
-                cursor.start().0
-            };
-
-            let offset = absolute_pixels - height.0;
-
-            ScrollOffset {
-                list_item_index: new_scroll_item,
-                offset_from_start: offset,
-            }
+        // The position is past items of unknown height, which the sum tree counts as empty, so
+        // estimate the item from the average height of the known ones.
+        let average_height = self.average_known_height();
+        let approximate_item = (absolute_pixels / average_height)
+            .as_f32()
+            .min(self.content.summary().count as f32);
+        ScrollOffset {
+            list_item_index: Count(approximate_item.floor() as usize),
+            offset_from_start: approximate_item.fract().into_pixels() * average_height,
         }
     }
 
@@ -892,28 +901,19 @@ impl<T> ListStateInner<T> {
     /// If all elements have been measured, this returns the exact height.
     fn approximate_height(&self) -> Pixels {
         let summary = self.content.summary();
-
-        if summary.count == summary.measured_count {
+        if summary.count == summary.known_count {
             return summary.height;
         }
-        let total_height = summary.height;
-        let total_items = summary.count;
-        let measured_items = summary.measured_count;
-
-        if measured_items == 0 {
+        if summary.known_count == 0 {
             return Pixels::zero();
         }
-
-        ((total_height.as_f32() / measured_items as f32) * total_items as f32).into_pixels()
+        (self.average_known_height().as_f32() * summary.count as f32).into_pixels()
     }
 
     /// Returns the average height of the items that have been measured so far.
-    fn average_height_per_measured_item(&self) -> Pixels {
+    fn average_known_height(&self) -> Pixels {
         let summary = self.content.summary();
-        let total_height = summary.height;
-        let measured_items = summary.measured_count;
-
-        (total_height.as_f32() / measured_items as f32).into_pixels()
+        (summary.height.as_f32() / summary.known_count as f32).into_pixels()
     }
 
     fn invalidate_height_for_index(&mut self, index: usize) {
@@ -923,9 +923,10 @@ impl<T> ListStateInner<T> {
             // The last measured item is now the last measured item _before_ the index we're invalidating.
             let last_measured = new_items.summary().measured_count.saturating_sub(1);
 
-            let list_item = ListItem { height: None };
-
-            new_items.push(list_item);
+            new_items.push(ListItem {
+                height: None,
+                last_height: cursor.item().and_then(|item| item.last_height),
+            });
             cursor.next();
             new_items.push_tree(cursor.suffix());
             (new_items, last_measured)
@@ -1006,7 +1007,7 @@ impl<T> ListStateInner<T> {
     }
 
     fn add_item(&mut self) {
-        self.content.push(ListItem { height: None });
+        self.content.push(ListItem::unmeasured());
     }
 
     fn scroll_to(&mut self, index: usize, offset_from_start: Option<Pixels>) {

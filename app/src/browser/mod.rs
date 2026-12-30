@@ -1,7 +1,9 @@
 //! Picolas Code's in-app browser ("Navegador"): web pages in browser tabs, and the project's dev
 //! servers from `.claude/launch.json`, started with their output in a log panel.
 
+pub mod external;
 pub mod launch;
+pub mod pdf;
 pub mod server;
 mod tabs;
 pub mod url;

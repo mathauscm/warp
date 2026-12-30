@@ -15,7 +15,9 @@ use super::Workspace;
 use crate::app_state::{ClaudeChatPaneSnapshot, LeafContents, LeafSnapshot, PaneNodeSnapshot};
 use crate::native_chat::registry::ChatActivity;
 use crate::native_chat::{ChatWorkspace, ClaudeChatView};
-use crate::pane_group::{ClaudeChatPane, PaneGroup, PaneId, PanesLayout};
+use crate::pane_group::{
+    AnyPaneContent, ClaudeChatPane, Direction, PaneGroup, PaneId, PanesLayout,
+};
 use crate::workspace::WorkspaceRegistry;
 use crate::workspace::util::PaneViewLocator;
 
@@ -47,6 +49,20 @@ impl Workspace {
         if let Some(name) = group {
             self.move_active_tab_to_named_group(name, ctx);
         }
+    }
+
+    pub(super) fn open_claude_chat_beside(
+        &mut self,
+        snapshot: ClaudeChatPaneSnapshot,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        let active_group = self.active_tab_pane_group().clone();
+        let focused = active_group.as_ref(ctx).focused_pane_id(ctx);
+        let pane: Box<dyn AnyPaneContent> = Box::new(ClaudeChatPane::new(snapshot, ctx));
+        active_group.update(ctx, |group, ctx| {
+            group.add_pane_sibling(focused, Direction::Right, pane, true, ctx);
+        });
+        ctx.dispatch_global_action("workspace:save_app", ());
     }
 
     /// Swaps the chat of the chat tab to reuse for one on `snapshot`, and activates that tab.
@@ -215,7 +231,7 @@ impl Workspace {
             return true;
         }
         let session = view.as_ref(ctx).session().clone();
-        session.as_ref(ctx).kill();
+        session.update(ctx, |session, _| session.kill());
         if is_last_tab {
             let mut snapshot = ClaudeChatPaneSnapshot::new(session.as_ref(ctx).cwd().to_path_buf());
             snapshot.workspace = session.as_ref(ctx).workspace().cloned();

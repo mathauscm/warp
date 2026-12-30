@@ -5,6 +5,8 @@ mod cards;
 pub(super) mod git_status;
 mod logic;
 mod popovers;
+mod question_card;
+mod voice_bar;
 mod widgets;
 
 use std::collections::HashMap;
@@ -15,10 +17,11 @@ use std::time::Duration;
 use base64::Engine as _;
 use claude_chat::artifacts::{ArtifactKind, kind_label_pt};
 use claude_chat::attachments::{self, AttachmentKind, FileDelivery, ListedFile};
+use claude_chat::history::BASH_MODE_COMMAND;
 use claude_chat::inline::{self, DraftAttachment, DraftContent, TokenId, TokenKind};
-use claude_chat::presentation;
 use claude_chat::protocol::{OutgoingDocument, OutgoingImage};
 use claude_chat::reducer::{ConversationChange, ConversationStatus};
+use claude_chat::shell;
 use claude_chat::timeline::{PendingRequest, PendingRequestKind, TimelineItem};
 use instant::Instant;
 use pathfinder_color::ColorU;
@@ -47,8 +50,10 @@ use warpui::{
 };
 
 use self::logic::{CommandEntry, UiCommand};
+use self::question_card::QuestionState;
+use self::voice_bar::{VoiceBarMouse, VoiceSound};
 use self::widgets::{Look, icon, with_alpha};
-use super::SidePanelSection;
+use super::{ClaudeChatView, ClaudeChatViewAction, SidePanelSection};
 use crate::editor::{
     CursorColors, EditorOptions, EditorView, Event as EditorEvent, PlainTextEditorViewAction,
     PropagateAndNoOpNavigationKeys, TextColors, TextOptions, TextStyleOperation,
@@ -64,17 +69,15 @@ const MENTION_CHIP_HEIGHT: f32 = 24.;
 const MENTION_CHIPS_INSET: f32 = 14.;
 /// Space between the mention pills and the box's top edge.
 const MENTION_CHIPS_OFFSET: f32 = 6.;
-const PLACEHOLDER: &str = "Digite / para comandos";
+const PLACEHOLDER: &str = "Digite / para comandos ou ! para rodar no terminal";
 const PLACEHOLDER_PERMISSION: &str = "Digite para negar e dizer o que fazer";
-const PLACEHOLDER_QUESTION: &str =
-    "Escreva outra resposta, ou deixe vazio para usar a opção marcada";
 const PLACEHOLDER_PLAN: &str = "Comente para continuar planejando, ou deixe vazio para aprovar";
 const PLACEHOLDER_WORKING: &str = "Digite para enfileirar uma mensagem";
 
 /// The keymap flag on the composer's editor, so Shift+Tab cycles the permission mode instead of
 /// unindenting.
 const EDITOR_FLAG: &str = "NativeChatComposerEditor";
-/// Set while a question waits and the editor is empty, so digits pick its options.
+/// Set while a question waits and its answer field is unused, so digits pick its options.
 const PICK_DIGITS_FLAG: &str = "NativeChatPickDigits";
 
 /// How soon a second Esc must follow the first to interrupt Claude.
@@ -90,6 +93,10 @@ const VOICE_NOT_ALLOWED_MESSAGE: &str = "A sua conta Warp não permite entrada p
 const POPOVER_REOPEN_GUARD: Duration = Duration::from_millis(300);
 const SLIDER_SETTLE_DURATION: Duration = Duration::from_millis(160);
 const SLIDER_FRAME: Duration = Duration::from_millis(16);
+const VOICE_FRAME: Duration = Duration::from_millis(50);
+/// More than the bars that fit in the widest composer.
+#[cfg(feature = "voice_input")]
+const VOICE_LEVELS: usize = 400;
 /// Rows of the "/" and "@" menus shown at once.
 const MENU_VISIBLE_ROWS: usize = 8;
 /// Upper bounds of the lists that keep a mouse state per row.
@@ -113,6 +120,7 @@ const BAR_MINIMAL_MODEL_MAX_WIDTH: f32 = 56.;
 /// How often the bar's git status is read again between Claude's turns.
 const GIT_POLL_INTERVAL: Duration = Duration::from_secs(15);
 const QUEUED_PREVIEW_CHARS: usize = 160;
+const SHELL_WITH_ATTACHMENTS: &str = "Remova os anexos para rodar o comando.";
 const QUEUED_ALREADY_SENT: &str = "A mensagem já começou a ser lida.";
 /// How much shorter than a line an attachment's token is, in font sizes. The text layout pads a
 /// bordered run by a fifth of the font size, so this leaves a tenth of it between the tokens of
@@ -179,6 +187,8 @@ pub enum ComposerAction {
     SetEffort(usize),
     /// Starts or stops dictation.
     ToggleVoice,
+    /// Ends dictation without inserting any text.
+    DiscardVoice,
     ToggleArtifactKindMenu,
     RemoveArtifactKind,
     ResetEffort,
@@ -187,13 +197,13 @@ pub enum ComposerAction {
     /// A row of the "/" or "@" menu was clicked.
     AcceptMenuRow(usize),
     Permission(PermissionChoice),
-    ToggleOption {
-        question: usize,
-        option: usize,
-    },
-    /// A digit key picked this option of the active question.
-    PickDigit(usize),
-    SubmitAnswers,
+    /// Picks this option of the question on screen, or drops it.
+    ToggleOption(usize),
+    /// The user went into the field for their own answer.
+    WriteOwnAnswer,
+    PreviousQuestion,
+    NextQuestion,
+    AdvanceQuestion,
     DismissQuestion,
     Plan(PlanChoice),
     ToggleTodos,
@@ -371,15 +381,6 @@ enum LoadedPath {
     File(FileChip),
 }
 
-/// The options picked in the question card on top.
-#[derive(Debug, Default)]
-struct QuestionState {
-    request_id: String,
-    selected: Vec<Vec<usize>>,
-    /// The question digits and typed text answer.
-    active: usize,
-}
-
 /// The knob of the effort slider gliding from where it was let go to its level.
 #[derive(Debug, Clone, Copy)]
 struct SliderSettle {
@@ -416,6 +417,8 @@ struct MouseStates {
     git: MouseStateHandle,
     git_repos: Vec<MouseStateHandle>,
     mic: MouseStateHandle,
+    discard_voice: MouseStateHandle,
+    finish_voice: MouseStateHandle,
     artifact_kind: MouseStateHandle,
     remove_artifact_kind: MouseStateHandle,
     send: MouseStateHandle,
@@ -434,6 +437,8 @@ struct MouseStates {
     deny: MouseStateHandle,
     submit_answers: MouseStateHandle,
     dismiss_question: MouseStateHandle,
+    previous_question: MouseStateHandle,
+    next_question: MouseStateHandle,
     keep_planning: MouseStateHandle,
     approve: MouseStateHandle,
     approve_accept_edits: MouseStateHandle,
@@ -448,6 +453,8 @@ impl Default for MouseStates {
             git: Default::default(),
             git_repos: handles(MAX_CHIPS),
             mic: Default::default(),
+            discard_voice: Default::default(),
+            finish_voice: Default::default(),
             artifact_kind: Default::default(),
             remove_artifact_kind: Default::default(),
             send: Default::default(),
@@ -466,6 +473,8 @@ impl Default for MouseStates {
             deny: Default::default(),
             submit_answers: Default::default(),
             dismiss_question: Default::default(),
+            previous_question: Default::default(),
+            next_question: Default::default(),
             keep_planning: Default::default(),
             approve: Default::default(),
             approve_accept_edits: Default::default(),
@@ -516,6 +525,9 @@ pub struct ComposerView {
     queued: Vec<QueuedMessage>,
     last_escape: Option<Instant>,
     question: QuestionState,
+    /// The user's own answer to the question on screen.
+    answer_editor: ViewHandle<EditorView>,
+    question_scroll: ClippedScrollStateHandle,
     is_todos_expanded: bool,
     plan_scroll: ClippedScrollStateHandle,
     preview_scroll: ClippedScrollStateHandle,
@@ -538,10 +550,25 @@ fn register_bindings(app: &mut AppContext) {
         ComposerAction::CycleMode,
         id!(EDITOR_FLAG),
     )]);
+    // On macOS, ⌘D already splits every kind of pane, and Ctrl+D deletes forward in text fields.
+    if !cfg!(target_os = "macos") {
+        app.register_fixed_bindings([
+            FixedBinding::new(
+                "ctrl-d",
+                ClaudeChatViewAction::SplitTerminal,
+                id!(EDITOR_FLAG),
+            ),
+            FixedBinding::new(
+                "ctrl-d",
+                ClaudeChatViewAction::SplitTerminal,
+                id!(ClaudeChatView::ui_name()),
+            ),
+        ]);
+    }
     for digit in 1..=9usize {
         app.register_fixed_bindings([FixedBinding::new(
             format!("{digit}"),
-            ComposerAction::PickDigit(digit - 1),
+            ComposerAction::ToggleOption(digit - 1),
             id!(ComposerView::ui_name()) & id!(PICK_DIGITS_FLAG),
         )]);
     }
@@ -561,25 +588,39 @@ impl ComposerView {
             TextOptions::ui_text(Some(font_size), crate::appearance::Appearance::as_ref(ctx));
         text.font_family_override = Some(design::fonts(ctx).ui);
         text.text_colors_override = Some(editor_text_colors(ctx));
+        let options = move |text| EditorOptions {
+            autogrow: true,
+            soft_wrap: true,
+            text,
+            propagate_and_no_op_vertical_navigation_keys:
+                PropagateAndNoOpNavigationKeys::AtBoundary,
+            cursor_colors_fn: Box::new(|app| {
+                let palette = ChatDesign::as_ref(app).palette(app);
+                CursorColors {
+                    cursor: ThemeFill::Solid(palette.accent.0),
+                    selection: ThemeFill::Solid(palette.selection.0),
+                }
+            }),
+            ..Default::default()
+        };
+        let answer_text = text.clone();
+        let answer_editor = ctx.add_view(|ctx| {
+            let mut editor = EditorView::new(options(answer_text), ctx);
+            editor.set_line_height_ratio(Some(line_height_ratio), ctx);
+            editor.set_beam_cursor_width(CURSOR_WIDTH, ctx);
+            editor.set_placeholder_text(question_card::OWN_ANSWER_PLACEHOLDER, ctx);
+            editor
+        });
+        ctx.subscribe_to_view(&answer_editor, |me, _, event, ctx| {
+            me.on_answer_editor_event(event, ctx)
+        });
         let editor = ctx.add_view(|ctx| {
             let options = EditorOptions {
-                autogrow: true,
-                soft_wrap: true,
-                text,
                 delegate_paste_handling: true,
-                propagate_and_no_op_vertical_navigation_keys:
-                    PropagateAndNoOpNavigationKeys::AtBoundary,
-                cursor_colors_fn: Box::new(|app| {
-                    let palette = ChatDesign::as_ref(app).palette(app);
-                    CursorColors {
-                        cursor: ThemeFill::Solid(palette.accent.0),
-                        selection: ThemeFill::Solid(palette.selection.0),
-                    }
-                }),
                 keymap_context_modifier: Some(Box::new(|context, _| {
                     context.set.insert(EDITOR_FLAG);
                 })),
-                ..Default::default()
+                ..options(text)
             };
             let mut editor = EditorView::new(options, ctx);
             editor.set_forwards_dropped_files(true);
@@ -598,10 +639,12 @@ impl ComposerView {
         ctx.subscribe_to_model(&ChatDesign::handle(ctx), |me, _, _, ctx| {
             let colors = editor_text_colors(ctx);
             let line_height_ratio = ChatDesign::as_ref(ctx).sizes().line_height_ratio;
-            me.editor.update(ctx, |editor, ctx| {
-                editor.set_text_colors(colors, ctx);
-                editor.set_line_height_ratio(Some(line_height_ratio), ctx);
-            });
+            for editor in [&me.editor, &me.answer_editor] {
+                editor.update(ctx, |editor, ctx| {
+                    editor.set_text_colors(colors.clone(), ctx);
+                    editor.set_line_height_ratio(Some(line_height_ratio), ctx);
+                });
+            }
             me.style_tokens(ctx);
             ctx.notify();
         });
@@ -639,6 +682,8 @@ impl ComposerView {
             queued: Vec::new(),
             last_escape: None,
             question: QuestionState::default(),
+            answer_editor,
+            question_scroll: Default::default(),
             is_todos_expanded: false,
             plan_scroll: Default::default(),
             preview_scroll: Default::default(),
@@ -647,6 +692,7 @@ impl ComposerView {
             mouse: MouseStates::default(),
         };
         me.refresh_menu(ctx);
+        me.sync_question(ctx);
         me.update_placeholder(ctx);
         me.send_dev_queue(ctx);
         me.attach_dev_files(ctx);
@@ -749,7 +795,11 @@ impl ComposerView {
     }
 
     pub fn focus(&mut self, ctx: &mut ViewContext<Self>) {
-        ctx.focus(&self.editor);
+        if self.is_asking(ctx) {
+            ctx.focus(&self.answer_editor);
+        } else {
+            ctx.focus(&self.editor);
+        }
     }
 
     /// Whether anything was typed or attached that wasn't sent yet.
@@ -1265,18 +1315,6 @@ impl ComposerView {
             .cloned()
     }
 
-    fn wants_digits(&self, app: &AppContext) -> bool {
-        self.menu.is_none()
-            && self.is_editor_empty
-            && self
-                .session
-                .as_ref(app)
-                .conversation()
-                .pending_requests()
-                .first()
-                .is_some_and(|request| matches!(request.kind, PendingRequestKind::Question { .. }))
-    }
-
     // --- events -----------------------------------------------------------------------------
 
     fn on_editor_event(&mut self, event: &EditorEvent, ctx: &mut ViewContext<Self>) {
@@ -1305,10 +1343,16 @@ impl ComposerView {
                 is_listening,
                 is_transcribing,
             } => {
+                let was_listening = self.voice.is_listening;
                 self.voice = VoiceState {
                     is_listening: *is_listening,
                     is_transcribing: *is_transcribing,
                 };
+                if self.voice.is_listening && !was_listening {
+                    self.close_popovers(ctx);
+                    self.animate_voice(ctx);
+                }
+                self.refocus(ctx);
                 ctx.notify();
             }
             EditorEvent::DroppedImageFiles(paths) | EditorEvent::DroppedFiles(paths) => {
@@ -1398,30 +1442,10 @@ impl ComposerView {
         }
     }
 
-    /// Resets the picked options when another question comes up.
-    fn sync_question(&mut self, ctx: &mut ViewContext<Self>) {
-        match self.first_pending(ctx) {
-            Some(PendingRequest {
-                request_id,
-                kind: PendingRequestKind::Question { questions, .. },
-                ..
-            }) => {
-                if self.question.request_id != request_id {
-                    self.question = QuestionState {
-                        request_id,
-                        selected: vec![Vec::new(); questions.len()],
-                        active: 0,
-                    };
-                }
-            }
-            Some(_) | None => self.question = QuestionState::default(),
-        }
-    }
-
     fn update_placeholder(&mut self, ctx: &mut ViewContext<Self>) {
         let placeholder = match self.first_pending(ctx).map(|request| request.kind) {
             Some(PendingRequestKind::Permission { .. }) => PLACEHOLDER_PERMISSION,
-            Some(PendingRequestKind::Question { .. }) => PLACEHOLDER_QUESTION,
+            Some(PendingRequestKind::Question { .. }) => PLACEHOLDER_WORKING,
             Some(PendingRequestKind::PlanApproval { .. }) => PLACEHOLDER_PLAN,
             None if self.is_working(ctx) => PLACEHOLDER_WORKING,
             None => self
@@ -1544,7 +1568,9 @@ impl ComposerView {
                 matches,
                 selected,
             })
-        } else if let Some((at, query)) = logic::mention_query(&text) {
+        } else if let Some((at, query)) = logic::mention_query(&text)
+            && shell::parse_input(&text).is_none()
+        {
             match self.menu.take() {
                 Some(Menu::Files {
                     query: old_query,
@@ -1696,6 +1722,17 @@ impl ComposerView {
 
     fn submit(&mut self, ctx: &mut ViewContext<Self>) {
         let text = self.buffer_text(ctx);
+        if let Some(command) = shell::parse_input(&text) {
+            if self.has_attachments() {
+                self.show_notice(SHELL_WITH_ATTACHMENTS, ctx);
+                return;
+            }
+            let command = command.to_owned();
+            self.session
+                .update(ctx, |session, ctx| session.run_shell_command(command, ctx));
+            self.clear_text(ctx);
+            return;
+        }
         if let Some(request) = self.first_pending(ctx) {
             match request.kind {
                 PendingRequestKind::Permission { .. } => {
@@ -1713,7 +1750,7 @@ impl ComposerView {
                     return;
                 }
                 PendingRequestKind::Question { .. } => {
-                    self.submit_answers(ctx);
+                    self.advance_question(ctx);
                     return;
                 }
                 PendingRequestKind::PlanApproval { .. } => {
@@ -2007,82 +2044,6 @@ impl ComposerView {
         self.focus(ctx);
     }
 
-    fn toggle_option(&mut self, question: usize, option: usize, ctx: &mut ViewContext<Self>) {
-        let Some(PendingRequest {
-            kind: PendingRequestKind::Question { questions, .. },
-            ..
-        }) = self.first_pending(ctx)
-        else {
-            return;
-        };
-        let Some(spec) = questions.get(question) else {
-            return;
-        };
-        if option >= spec.options.len() {
-            return;
-        }
-        self.sync_question(ctx);
-        let Some(selected) = self.question.selected.get_mut(question) else {
-            return;
-        };
-        if spec.multi_select {
-            if let Some(position) = selected.iter().position(|&picked| picked == option) {
-                selected.remove(position);
-            } else {
-                selected.push(option);
-            }
-            self.question.active = question;
-        } else {
-            *selected = vec![option];
-            self.question.active = (question + 1).min(questions.len().saturating_sub(1));
-        }
-        ctx.notify();
-    }
-
-    fn submit_answers(&mut self, ctx: &mut ViewContext<Self>) {
-        let Some(PendingRequest {
-            request_id,
-            kind: PendingRequestKind::Question { questions, .. },
-            ..
-        }) = self.first_pending(ctx)
-        else {
-            return;
-        };
-        self.sync_question(ctx);
-        let typed = self.buffer_text(ctx);
-        let answers = match presentation::form_question_answers(
-            &questions,
-            &self.question.selected,
-            self.question.active,
-            &typed,
-        ) {
-            Ok(answers) => answers,
-            Err(unanswered) => {
-                self.question.active = unanswered;
-                ctx.notify();
-                return;
-            }
-        };
-        self.clear_text(ctx);
-        self.session.update(ctx, |session, ctx| {
-            session.answer_question(&request_id, answers, ctx)
-        });
-    }
-
-    fn dismiss_question(&mut self, ctx: &mut ViewContext<Self>) {
-        let Some(PendingRequest {
-            request_id,
-            kind: PendingRequestKind::Question { .. },
-            ..
-        }) = self.first_pending(ctx)
-        else {
-            return;
-        };
-        self.session.update(ctx, |session, ctx| {
-            session.answer_question(&request_id, Vec::new(), ctx)
-        });
-    }
-
     // --- images -------------------------------------------------------------------------------
 
     fn on_paste(&mut self, ctx: &mut ViewContext<Self>) {
@@ -2108,7 +2069,14 @@ impl ComposerView {
         let text = self
             .editor
             .read(ctx, |editor, _| editor.clipboard_text_content(content));
-        if inline::is_large_paste(&text) {
+        let is_shell_command = if self.is_editor_empty {
+            shell::parse_input(&text).is_some()
+        } else {
+            self.buffer_text(ctx)
+                .trim_start()
+                .starts_with(BASH_MODE_COMMAND)
+        };
+        if inline::is_large_paste(&text) && !is_shell_command {
             self.add_pasted(text, ctx);
             return;
         }
@@ -2118,6 +2086,11 @@ impl ComposerView {
     }
 
     fn pick_files(&mut self, ctx: &mut ViewContext<Self>) {
+        let mut config = FilePickerConfiguration::new().allow_multi_select();
+        // Elsewhere, a picker that allows folders can't choose files.
+        if cfg!(target_os = "macos") {
+            config = config.allow_folder();
+        }
         ctx.open_file_picker(
             move |result, ctx| {
                 let Ok(paths) = result else { return };
@@ -2125,9 +2098,7 @@ impl ComposerView {
                     handle.update(ctx, |me, ctx| me.attach_paths(paths, ctx));
                 }
             },
-            FilePickerConfiguration::new()
-                .allow_folder()
-                .allow_multi_select(),
+            config,
         );
     }
 
@@ -2401,6 +2372,41 @@ impl ComposerView {
         let _ = ctx;
     }
 
+    fn discard_voice(&mut self, ctx: &mut ViewContext<Self>) {
+        #[cfg(feature = "voice_input")]
+        self.editor
+            .update(ctx, |editor, ctx| editor.discard_voice_input(ctx));
+        #[cfg(not(feature = "voice_input"))]
+        let _ = ctx;
+    }
+
+    /// Redraws the sound picked up until the recording ends.
+    fn animate_voice(&mut self, ctx: &mut ViewContext<Self>) {
+        ctx.notify();
+        ctx.spawn(Timer::after(VOICE_FRAME), |me, _, ctx| {
+            if me.voice.is_listening {
+                me.animate_voice(ctx);
+            }
+        });
+    }
+
+    fn voice_sound(&self, app: &AppContext) -> Option<VoiceSound> {
+        #[cfg(feature = "voice_input")]
+        if self.voice.is_listening {
+            let voice_input = voice_input::VoiceInput::as_ref(app);
+            return Some(VoiceSound {
+                elapsed: voice_input
+                    .start_time()
+                    .map(|start| start.elapsed())
+                    .unwrap_or_default(),
+                levels: voice_input.latest_levels(VOICE_LEVELS),
+            });
+        }
+        #[cfg(not(feature = "voice_input"))]
+        let _ = app;
+        voice_bar::dev_sound()
+    }
+
     fn animate_slider_settle(&mut self, ctx: &mut ViewContext<Self>) {
         ctx.notify();
         if self
@@ -2458,18 +2464,29 @@ impl ComposerView {
             .finish(),
         );
 
-        column.add_child(
-            Container::new(self.render_bar(look, app))
-                .with_padding_top(8.)
-                .finish(),
-        );
+        let sound = self.voice_sound(app);
+        let bar = if sound.is_some() || self.voice.is_transcribing {
+            let mouse = VoiceBarMouse {
+                discard: self.mouse.discard_voice.clone(),
+                finish: self.mouse.finish_voice.clone(),
+            };
+            voice_bar::render_voice_bar(look, mouse, sound)
+        } else {
+            self.render_bar(look, app)
+        };
+        column.add_child(Container::new(bar).with_padding_top(8.).finish());
 
+        let border_color = if shell::parse_input(&self.buffer_text(app)).is_some() {
+            palette.accent.0
+        } else {
+            palette.border.0
+        };
         let card = Container::new(column.finish())
             .with_padding_top(sizes.composer_padding + 2.)
             .with_padding_bottom(sizes.composer_padding - 2.)
             .with_horizontal_padding(sizes.composer_padding)
             .with_background_color(palette.surface.0)
-            .with_border(Border::all(1.).with_border_color(palette.border.0))
+            .with_border(Border::all(1.).with_border_color(border_color))
             .with_corner_radius(look.radius(sizes.composer_radius))
             .with_drop_shadow(DropShadow {
                 color: palette.shadow.0,
@@ -2481,42 +2498,18 @@ impl ComposerView {
         SavePosition::new(card, &self.position_id("box")).finish()
     }
 
-    /// The dictation button: a microphone, a stop button while listening, dots while the audio is
-    /// transcribed.
     fn render_mic_button(&self, look: &Look) -> Box<dyn Element> {
         let look = look.clone();
-        let voice = self.voice;
         let size = look.sizes.button_size;
         Hoverable::new(self.mouse.mic.clone(), move |state| {
             let palette = &look.palette;
-            let hovered = state.is_hovered();
-            let (warp_icon, color, background) = if voice.is_listening {
-                (
-                    WarpIcon::StopFilled,
-                    palette.on_accent.0,
-                    Some(palette.error.0),
-                )
-            } else if voice.is_transcribing {
-                (
-                    WarpIcon::DotsHorizontal,
-                    palette.accent.0,
-                    Some(palette.surface_hover.0),
-                )
-            } else if hovered {
-                (
-                    WarpIcon::Microphone,
-                    palette.text.0,
-                    Some(palette.surface_hover.0),
-                )
+            let (color, background) = if state.is_hovered() {
+                (palette.text.0, Some(palette.surface_hover.0))
             } else {
-                (WarpIcon::Microphone, palette.text_muted.0, None)
+                (palette.text_muted.0, None)
             };
-            let icon_size = if voice.is_listening {
-                look.sizes.small_icon_size - 1.
-            } else {
-                look.sizes.icon_size
-            };
-            let mut container = Container::new(icon(warp_icon, color, icon_size))
+            let icon_size = look.sizes.icon_size;
+            let mut container = Container::new(icon(WarpIcon::Microphone, color, icon_size))
                 .with_uniform_padding((size - icon_size) / 2.)
                 .with_corner_radius(look.radius(size / 2.));
             if let Some(background) = background {
@@ -3489,7 +3482,7 @@ impl View for ComposerView {
 
     fn on_focus(&mut self, focus_ctx: &FocusContext, ctx: &mut ViewContext<Self>) {
         if focus_ctx.is_self_focused() {
-            ctx.focus(&self.editor);
+            self.focus(ctx);
         }
     }
 
@@ -3506,13 +3499,18 @@ impl View for ComposerView {
         let mut column = Flex::column()
             .with_main_axis_size(MainAxisSize::Min)
             .with_cross_axis_alignment(CrossAxisAlignment::Stretch);
-        for card in self.render_cards(&look, app) {
-            column.add_child(Container::new(card).with_padding_bottom(8.).finish());
+        let is_asking = self.is_asking(app);
+        let mut sections = self.render_cards(&look, app);
+        if !is_asking {
+            sections.push(self.render_box(&look, app));
         }
-        column.add_child(self.render_box(&look, app));
+        for (index, section) in sections.into_iter().enumerate() {
+            let gap = if index == 0 { 0. } else { 8. };
+            column.add_child(Container::new(section).with_padding_top(gap).finish());
+        }
 
         let mut stack = Stack::new().with_child(column.finish());
-        if !self.mentions.is_empty() {
+        if !self.mentions.is_empty() && !is_asking {
             stack.add_positioned_overlay_child(
                 self.render_mention_chips(&look),
                 OffsetPositioning::offset_from_save_position_element(
@@ -3702,6 +3700,7 @@ impl TypedActionView for ComposerView {
             }
             ComposerAction::SetEffort(index) => self.set_effort_level(*index, ctx),
             ComposerAction::ToggleVoice => self.toggle_voice(ctx),
+            ComposerAction::DiscardVoice => self.discard_voice(ctx),
             ComposerAction::ToggleArtifactKindMenu => {
                 if self.is_artifact_kind_menu_open {
                     self.close_popovers(ctx);
@@ -3734,14 +3733,11 @@ impl TypedActionView for ComposerView {
                 self.focus(ctx);
             }
             ComposerAction::Permission(choice) => self.answer_permission(*choice, ctx),
-            ComposerAction::ToggleOption { question, option } => {
-                self.toggle_option(*question, *option, ctx);
-            }
-            ComposerAction::PickDigit(option) => {
-                let question = self.question.active;
-                self.toggle_option(question, *option, ctx);
-            }
-            ComposerAction::SubmitAnswers => self.submit_answers(ctx),
+            ComposerAction::ToggleOption(option) => self.toggle_option(*option, ctx),
+            ComposerAction::WriteOwnAnswer => self.write_own_answer(ctx),
+            ComposerAction::PreviousQuestion => self.show_previous_question(ctx),
+            ComposerAction::NextQuestion => self.show_next_question(ctx),
+            ComposerAction::AdvanceQuestion => self.advance_question(ctx),
             ComposerAction::DismissQuestion => self.dismiss_question(ctx),
             ComposerAction::Plan(choice) => self.answer_plan(*choice, ctx),
             ComposerAction::ToggleTodos => {

@@ -465,6 +465,14 @@ impl AssetCache {
         assets[&key].to_external_type(source)
     }
 
+    /// Forgets an asset, which is loaded again if it's asked for.
+    pub fn evict(&self, source: &AssetSource) {
+        self.inner
+            .borrow_mut()
+            .retain(|handle, _| handle.source != *source);
+        self.image_cache.evict_image(source);
+    }
+
     pub fn insert_raw_asset_bytes<T: Asset>(
         &self,
         id: String,

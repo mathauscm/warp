@@ -8,16 +8,17 @@ mod side_panel;
 mod transcript;
 mod usage_bar;
 
-pub use usage_bar::ChatUsageBar;
-
 use std::path::PathBuf;
 use std::time::Duration;
 
 use base64::Engine as _;
 use claude_chat::protocol::OutgoingImage;
+use claude_chat::reducer::ConversationChange;
+use claude_chat::shell;
 use instant::Instant;
 use pathfinder_geometry::rect::RectF;
 use pathfinder_geometry::vector::vec2f;
+pub use usage_bar::ChatUsageBar;
 use warpui::elements::{
     Align, Border, ChildView, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment, Dismiss,
     DropShadow, Element, Expanded, Flex, Hoverable, Icon as SvgIcon, MainAxisAlignment,
@@ -40,11 +41,11 @@ use self::layout::{
 };
 use self::side_panel::{SidePanelEvent, SidePanelView};
 use self::transcript::{TranscriptEvent, TranscriptView};
-use super::ClaudeChatPaneSnapshot;
 use super::design::{ChatDesign, ChatDesignEvent, Palette, Sizes};
-use super::provider::ChatProviderSettings;
+use super::provider::{ChatProvider, ChatProviderSettings};
 use super::registry::{ChatActivity, NativeChatRegistry, NativeChatStatus};
 use super::session::{ClaudeChatSession, ClaudeChatSessionEvent};
+use super::{ChatFork, ClaudeChatPaneSnapshot, ForkKind};
 use crate::appearance::Appearance;
 use crate::pane_group::focus_state::PaneFocusHandle;
 use crate::pane_group::pane::view::{self, HeaderContent, StandardHeader, StandardHeaderOptions};
@@ -53,7 +54,6 @@ use crate::ui_components::blended_colors;
 use crate::ui_components::buttons::icon_button_with_color;
 use crate::ui_components::icons::Icon;
 use crate::workspace::WorkspaceAction;
-use claude_chat::reducer::ConversationChange;
 
 const NEW_CHAT_TITLE: &str = "Novo chat";
 const PANEL_TOGGLE_ICON: &str = "bundled/svg/info.svg";
@@ -86,6 +86,8 @@ pub enum ClaudeChatViewAction {
     /// Shows or hides the docked cards, or opens them as a popover when there's no room.
     ToggleSidePanel,
     DismissSidePanelPopover,
+    /// Opens a terminal in the chat's folder, split to the right.
+    SplitTerminal,
 }
 
 pub struct ClaudeChatView {
@@ -110,7 +112,11 @@ pub struct ClaudeChatView {
 
 impl ClaudeChatView {
     pub fn new(snapshot: ClaudeChatPaneSnapshot, ctx: &mut ViewContext<Self>) -> Self {
-        let pane_configuration = ctx.add_model(|_| PaneConfiguration::new(NEW_CHAT_TITLE));
+        let title = snapshot
+            .fork
+            .as_ref()
+            .map_or_else(|| NEW_CHAT_TITLE.to_owned(), ChatFork::chat_title);
+        let pane_configuration = ctx.add_model(|_| PaneConfiguration::new(title));
         let provider =
             snapshot.resolved_provider(*ChatProviderSettings::as_ref(ctx).default_provider);
         let session = ctx.add_model(|ctx| {
@@ -122,6 +128,7 @@ impl ClaudeChatView {
                     .clone()
                     .or_else(|| super::dev_workspace_for(&snapshot.cwd)),
                 snapshot.session_id.clone(),
+                snapshot.fork.clone(),
                 ctx,
             );
             if snapshot.model.is_some() {
@@ -140,6 +147,9 @@ impl ClaudeChatView {
                 ctx,
             )
         });
+        if let Some(mention) = snapshot.mention.clone() {
+            composer.update(ctx, |composer, ctx| composer.add_mention(mention, ctx));
+        }
         let side_panel = ctx.add_typed_action_view(|ctx| SidePanelView::new(session.clone(), ctx));
 
         ctx.subscribe_to_model(&ChatDesign::handle(ctx), |_, _, event, ctx| match event {
@@ -174,8 +184,11 @@ impl ClaudeChatView {
                 .set_window_bounds(window_id, RectF::new(vec2f(40., 40.), vec2f(width, 860.)));
         }
         if send_draft && let Some(draft) = snapshot.draft.clone() {
-            session.update(ctx, |session, ctx| {
-                session.send_message(draft, dev_images(), ctx)
+            session.update(ctx, |session, ctx| match shell::parse_input(&draft) {
+                Some(command) => session.run_shell_command(command.to_owned(), ctx),
+                None => {
+                    session.send_message(draft, dev_images(), ctx);
+                }
             });
         }
 
@@ -210,6 +223,8 @@ impl ClaudeChatView {
             model: None,
             draft: None,
             artifact_kind: None,
+            fork: None,
+            mention: None,
         }
     }
 
@@ -298,6 +313,28 @@ impl ClaudeChatView {
                 self.composer
                     .update(ctx, |composer, ctx| composer.add_mention(text, ctx));
             }
+            TranscriptEvent::AskBeside(text) => {
+                if let Some(mut snapshot) = self.fork_snapshot(None, ForkKind::SideChat, ctx) {
+                    snapshot.mention = Some(text.clone());
+                    // Focusing this chat first makes the side chat open beside it.
+                    ctx.emit(ClaudeChatViewEvent::Pane(PaneEvent::FocusSelf));
+                    ctx.dispatch_typed_action_deferred(WorkspaceAction::OpenClaudeChatBeside {
+                        snapshot: Box::new(snapshot),
+                    });
+                }
+            }
+            TranscriptEvent::Fork { at } => {
+                if let Some(snapshot) = self.fork_snapshot(Some(at.clone()), ForkKind::Branch, ctx)
+                {
+                    ctx.dispatch_typed_action_deferred(WorkspaceAction::OpenClaudeChatSnapshot {
+                        snapshot: Box::new(snapshot),
+                        group: None,
+                    });
+                }
+            }
+            TranscriptEvent::Focus => {
+                ctx.emit(ClaudeChatViewEvent::Pane(PaneEvent::FocusSelf));
+            }
             TranscriptEvent::OpenArtifact(artifact_id) => {
                 // Focusing this chat first makes the viewer open beside it.
                 ctx.emit(ClaudeChatViewEvent::Pane(PaneEvent::FocusSelf));
@@ -314,6 +351,30 @@ impl ClaudeChatView {
                 });
             }
         }
+    }
+
+    /// A new chat on a copy of this conversation, or `None` when there's nothing to copy yet.
+    fn fork_snapshot(
+        &self,
+        at: Option<String>,
+        kind: ForkKind,
+        app: &AppContext,
+    ) -> Option<ClaudeChatPaneSnapshot> {
+        let session = self.session.as_ref(app);
+        if !session.can_fork() {
+            return None;
+        }
+        let mut snapshot = ClaudeChatPaneSnapshot::new(session.cwd().to_path_buf());
+        snapshot.workspace = session.workspace().cloned();
+        snapshot.provider = Some(ChatProvider::Claude);
+        snapshot.model = session.chosen_model().map(str::to_owned);
+        snapshot.fork = Some(ChatFork {
+            session_id: session.session_id().to_owned(),
+            at,
+            title: session.title().unwrap_or(NEW_CHAT_TITLE).to_owned(),
+            kind,
+        });
+        Some(snapshot)
     }
 
     /// Shows the side panel's cards wherever they fit, with `section` expanded and scrolled to.
@@ -766,6 +827,9 @@ impl TypedActionView for ClaudeChatView {
     fn handle_action(&mut self, action: &Self::Action, ctx: &mut ViewContext<Self>) {
         match action {
             ClaudeChatViewAction::ToggleSidePanel => self.toggle_side_panel(ctx),
+            ClaudeChatViewAction::SplitTerminal => {
+                ctx.emit(ClaudeChatViewEvent::Pane(PaneEvent::SplitRight(None)));
+            }
             ClaudeChatViewAction::DismissSidePanelPopover => {
                 self.is_popover_open = false;
                 self.popover_dismissed_at = Some(Instant::now());

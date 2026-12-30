@@ -12,5 +12,6 @@ pub mod presentation;
 pub mod process;
 pub mod protocol;
 pub mod reducer;
+pub mod shell;
 pub mod timeline;
 pub mod update;

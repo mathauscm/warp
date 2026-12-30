@@ -5,6 +5,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use claude_chat::attachments::{AttachedFile, split_attached_files};
+use claude_chat::history::BASH_MODE_COMMAND;
 use claude_chat::inline::{self, MessagePart, TokenKind};
 use claude_chat::presentation::{Row, WorkGroup};
 use claude_chat::timeline::{
@@ -16,11 +17,11 @@ use pathfinder_geometry::vector::Vector2F;
 use warpui::elements::new_scrollable::{ScrollableAppearance, SingleAxisConfig};
 use warpui::elements::shimmering_text::{ShimmerConfig, ShimmeringTextElement};
 use warpui::elements::{
-    Align, Border, Clipped, ClippedScrollable, ConstrainedBox, Container, CornerRadius,
-    CrossAxisAlignment, DispatchEventResult, Empty, EventHandler, Expanded, Fill, Flex,
-    FormattedTextElement, HeadingFontSizeMultipliers, Highlight, HighlightedRange, Hoverable,
-    Icon as SvgIcon, MainAxisAlignment, MainAxisSize, NewScrollable, ParentElement, Point, Radius,
-    ScrollbarWidth, SelectableElement, Shrinkable, Text, Wrap,
+    Align, Border, Clipped, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment,
+    DispatchEventResult, Empty, EventHandler, Expanded, Fill, Flex, FormattedTextElement,
+    HeadingFontSizeMultipliers, Highlight, HighlightedRange, Hoverable, Icon as SvgIcon,
+    MainAxisAlignment, MainAxisSize, NewScrollable, ParentElement, Point, Radius, ScrollbarWidth,
+    SelectableElement, Shrinkable, Text, Wrap,
 };
 use warpui::event::DispatchedEvent;
 use warpui::fonts::{FamilyId, Properties, Weight};
@@ -37,6 +38,7 @@ use super::markdown::{self, Block};
 use super::paths::PathChip;
 use super::{TranscriptAction, TranscriptView, chips, images, tools};
 use crate::native_chat::design::{self, ChatDesign, Palette, Sizes};
+use crate::native_chat::session::LoginState;
 
 pub(super) const ICON_CHEVRON_RIGHT: &str = "bundled/svg/picolas-chevron-right.svg";
 pub(super) const ICON_CHEVRON_DOWN: &str = "bundled/svg/picolas-chevron-down.svg";
@@ -44,6 +46,7 @@ pub(super) const ICON_COPY: &str = "bundled/svg/picolas-copy.svg";
 pub(super) const ICON_CHECK: &str = "bundled/svg/picolas-check.svg";
 const ICON_THINKING: &str = "bundled/svg/picolas-lightbulb.svg";
 const ICON_ALERT: &str = "bundled/svg/picolas-alert.svg";
+const ICON_FORK: &str = "bundled/svg/picolas-fork.svg";
 const ICON_STOP: &str = "bundled/svg/picolas-stop.svg";
 const ICON_IMAGE: &str = "bundled/svg/picolas-image.svg";
 
@@ -97,6 +100,9 @@ pub(super) struct RowContext<'a> {
     pub view: &'a TranscriptView,
     pub items: &'a [TimelineItem],
     pub cwd: &'a Path,
+    /// Whether another chat can start from a copy of this conversation.
+    pub can_fork: bool,
+    pub login: LoginState,
     pub style: &'a Style,
     /// The top-level row being drawn, for toggles to re-measure it.
     pub row: usize,
@@ -297,13 +303,12 @@ fn render_user_message(cx: &RowContext, message: &UserMessage) -> Box<dyn Elemen
             .finish(),
         );
     }
-    if let Some(output) = message
-        .command
-        .as_ref()
-        .and_then(|command| command.output.as_deref())
-        .filter(|output| !output.trim().is_empty())
+    if let Some(command) = &message.command
+        && let Some(output) = &command.output
+        && !output.trim().is_empty()
     {
-        column.add_child(render_command_output(cx, &key, output));
+        let is_shell = command.name == BASH_MODE_COMMAND;
+        column.add_child(render_command_output(cx, &key, output, is_shell));
     }
 
     let hover = cx.view.mouse(&format!("hover:{key}"));
@@ -319,6 +324,7 @@ fn render_user_message(cx: &RowContext, message: &UserMessage) -> Box<dyn Elemen
             copied,
             key,
             copy_text,
+            None,
             MainAxisAlignment::End,
         );
         column.add_child(footer);
@@ -397,10 +403,15 @@ fn render_attachment_chips(
     ((!is_empty).then(|| row.finish()), expanded)
 }
 
-/// What a local slash command like `/context` printed, folded under its chip.
-fn render_command_output(cx: &RowContext, key: &str, output: &str) -> Box<dyn Element> {
+/// What a local command like `/context` or `!ls` printed, foldable under its chip.
+fn render_command_output(
+    cx: &RowContext,
+    key: &str,
+    output: &str,
+    expanded_by_default: bool,
+) -> Box<dyn Element> {
     let toggle_key = format!("output:{key}");
-    let expanded = cx.view.is_expanded(&toggle_key, false);
+    let expanded = cx.view.is_expanded(&toggle_key, expanded_by_default);
     let header = disclosure_line(
         cx,
         &toggle_key,
@@ -577,6 +588,7 @@ fn message_footer(
     copied: bool,
     key: String,
     copy_text: String,
+    fork: Option<Box<dyn Element>>,
     alignment: MainAxisAlignment,
 ) -> Box<dyn Element> {
     let mut row = Flex::row()
@@ -601,6 +613,9 @@ fn message_footer(
         row.add_child(copy_button(
             style, copy_mouse, copied, key, copy_text, false,
         ));
+        if let Some(fork) = fork {
+            row.add_child(fork);
+        }
     }
     ConstrainedBox::new(row.finish())
         .with_height(MESSAGE_FOOTER_HEIGHT)
@@ -662,6 +677,51 @@ pub(super) fn copy_button(
     .finish()
 }
 
+/// Names itself only while hovered, to keep the line under an answer quiet.
+fn fork_button(
+    style: &Style,
+    mouse: warpui::elements::MouseStateHandle,
+    at: String,
+) -> Box<dyn Element> {
+    let palette = style.palette.clone();
+    let ui = style.ui;
+    let font_size = style.sizes.tiny_font_size;
+    let icon_size = style.sizes.small_icon_size;
+    let radius = style.sizes.chip_radius;
+    Hoverable::new(mouse, move |state| {
+        let color = if state.is_hovered() {
+            palette.text.0
+        } else {
+            palette.text_muted.0
+        };
+        let mut content = Flex::row()
+            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_main_axis_size(MainAxisSize::Min)
+            .with_spacing(5.)
+            .with_child(icon(ICON_FORK, color, icon_size));
+        if state.is_hovered() {
+            content.add_child(
+                Text::new_inline("Fork a partir desta resposta", ui, font_size)
+                    .with_color(color)
+                    .with_selectable(false)
+                    .finish(),
+            );
+        }
+        let mut button = Container::new(content.finish())
+            .with_uniform_padding(SMALL_BUTTON_PADDING)
+            .with_corner_radius(CornerRadius::with_all(Radius::Pixels(radius)));
+        if state.is_hovered() {
+            button = button.with_background_color(palette.surface_hover.0);
+        }
+        button.finish()
+    })
+    .with_cursor(Cursor::PointingHand)
+    .on_click(move |ctx, _, _| {
+        ctx.dispatch_typed_action(TranscriptAction::Fork { at: at.clone() });
+    })
+    .finish()
+}
+
 fn render_assistant(cx: &RowContext, text: &AssistantText, nested: bool) -> Box<dyn Element> {
     let body = render_markdown(cx, &text.id, &text.markdown, MarkdownTone::Normal);
     if nested || text.is_streaming {
@@ -673,6 +733,11 @@ fn render_assistant(cx: &RowContext, text: &AssistantText, nested: bool) -> Box<
     let copied = cx.view.is_copied(&key);
     let time = text.timestamp.map(|time| format_time(time, cx.now));
     let markdown = text.markdown.clone();
+    let fork = text
+        .uuid
+        .clone()
+        .filter(|_| cx.can_fork)
+        .map(|at| (cx.view.mouse(&format!("fork:{key}")), at));
     let style = cx.style.clone();
     Hoverable::new(hover, move |state| {
         Flex::column()
@@ -687,6 +752,7 @@ fn render_assistant(cx: &RowContext, text: &AssistantText, nested: bool) -> Box<
                     copied,
                     key,
                     markdown,
+                    fork.map(|(mouse, at)| fork_button(&style, mouse, at)),
                     MainAxisAlignment::Start,
                 ))
                 .with_padding_top(2.)
@@ -1081,6 +1147,8 @@ fn render_notice(cx: &RowContext, notice: &Notice) -> Box<dyn Element> {
             )
             .finish(),
         NoticeKind::Error(message) => error_card(cx, message),
+        NoticeKind::LoginRequired => render_login_card(cx, notice),
+        NoticeKind::ForkedFrom(title) => divider(cx, &format!("Contexto de “{title}”")),
         NoticeKind::Info(text) => Text::new(
             details::strip_ansi(text).trim().to_owned(),
             cx.style.ui,
@@ -1285,14 +1353,18 @@ pub(super) fn scroll_box(
     } else {
         child
     };
-    let scrollable = ClippedScrollable::vertical(
-        cx.view.scroll_handle(key),
-        child,
-        ScrollbarWidth::Auto,
+    // The wheel goes on to the transcript once there's nothing left to scroll here.
+    let scrollable = NewScrollable::vertical(
+        SingleAxisConfig::Clipped {
+            handle: cx.view.scroll_handle(key),
+            child,
+        },
         Fill::Solid(palette.border_strong.0),
         Fill::Solid(palette.text_faint.0),
         Fill::None,
     )
+    .with_vertical_scrollbar(ScrollableAppearance::new(ScrollbarWidth::Auto, false))
+    .with_propagate_mousewheel_if_not_handled(true)
     .finish();
     Container::new(
         ConstrainedBox::new(scrollable)
@@ -1339,6 +1411,84 @@ pub(super) fn error_card(cx: &RowContext, message: &str) -> Box<dyn Element> {
     .with_background_color(palette.error_background.0)
     .with_border(Border::all(1.).with_border_color(palette.error_border.0))
     .with_corner_radius(CornerRadius::with_all(Radius::Pixels(sizes.card_radius)))
+    .finish()
+}
+
+fn render_login_card(cx: &RowContext, notice: &Notice) -> Box<dyn Element> {
+    let message = match cx.login {
+        LoginState::Idle => {
+            "O Claude está sem login neste computador, ou o login venceu. Entre de novo e a \
+             mensagem é reenviada sozinha."
+        }
+        LoginState::SigningIn => {
+            "Termine de entrar no navegador. A mensagem é reenviada assim que o login terminar."
+        }
+        LoginState::Failed => "Não deu para entrar. Tente de novo ou rode `claude auth login`.",
+    };
+    let mut card = Flex::column()
+        .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
+        .with_spacing(8.)
+        .with_child(error_card(cx, message));
+    let is_last = matches!(
+        cx.items.last(),
+        Some(TimelineItem::Notice(last)) if last.id == notice.id
+    ) || matches!(
+        cx.items,
+        [.., TimelineItem::Notice(last), TimelineItem::TurnEnd(_)] if last.id == notice.id
+    );
+    if is_last {
+        let sign_in = match cx.login {
+            LoginState::Idle | LoginState::Failed => "Entrar",
+            LoginState::SigningIn => "Abrir o navegador de novo",
+        };
+        card.add_child(
+            Flex::row()
+                .with_spacing(8.)
+                .with_child(card_button(cx, "login", sign_in, TranscriptAction::SignIn))
+                .with_child(card_button(
+                    cx,
+                    "retry-login",
+                    "Tentar de novo",
+                    TranscriptAction::RetryLogin,
+                ))
+                .finish(),
+        );
+    }
+    card.finish()
+}
+
+fn card_button(
+    cx: &RowContext,
+    key: &str,
+    label: &'static str,
+    action: TranscriptAction,
+) -> Box<dyn Element> {
+    let palette = cx.palette().clone();
+    let ui = cx.style.ui;
+    let font_size = cx.sizes().small_font_size;
+    let radius = cx.sizes().chip_radius;
+    Hoverable::new(cx.view.mouse(key), move |state| {
+        let background = if state.is_hovered() {
+            palette.surface_hover.0
+        } else {
+            palette.surface.0
+        };
+        Container::new(
+            Text::new_inline(label, ui, font_size)
+                .with_color(palette.text.0)
+                .with_style(Properties::default().weight(Weight::Medium))
+                .with_selectable(false)
+                .finish(),
+        )
+        .with_horizontal_padding(12.)
+        .with_vertical_padding(5.)
+        .with_background_color(background)
+        .with_border(Border::all(1.).with_border_color(palette.border_strong.0))
+        .with_corner_radius(CornerRadius::with_all(Radius::Pixels(radius)))
+        .finish()
+    })
+    .with_cursor(Cursor::PointingHand)
+    .on_click(move |ctx, _, _| ctx.dispatch_typed_action(action.clone()))
     .finish()
 }
 
