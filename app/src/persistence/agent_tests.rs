@@ -1,6 +1,5 @@
 use chrono::NaiveDate;
 use diesel_migrations::MigrationHarness;
-use prost::Message as _;
 
 use super::*;
 use crate::ai::agent::conversation::{AIConversation, AIConversationId};

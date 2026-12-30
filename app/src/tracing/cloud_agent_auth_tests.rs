@@ -1,4 +1,3 @@
-use base64::Engine as _;
 use chrono::TimeDelta;
 
 use super::*;

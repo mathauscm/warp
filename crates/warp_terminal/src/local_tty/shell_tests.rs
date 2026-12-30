@@ -1,3 +1,5 @@
+use tempfile::tempdir;
+
 use super::*;
 
 #[test]
