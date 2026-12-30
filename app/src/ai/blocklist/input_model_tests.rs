@@ -16,7 +16,6 @@ use std::sync::Arc;
 
 use chrono::Duration;
 use parking_lot::FairMutex;
-use settings::Setting as _;
 use warpui::r#async::executor::Background;
 use warpui::{App, AppContext, EntityId, ModelHandle, SingletonEntity};
 

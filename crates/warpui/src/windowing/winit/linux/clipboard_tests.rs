@@ -4,8 +4,13 @@
 /// to avoid duplication. These tests focus on Linux-specific clipboard behavior.
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod clipboard_tests {
+    use std::sync::{Mutex, PoisonError};
+
     use crate::clipboard::{Clipboard, ClipboardContent};
     use crate::windowing::winit::linux::LinuxClipboard;
+
+    /// The system clipboard is shared, so tests that write to it can't overlap.
+    static CLIPBOARD_LOCK: Mutex<()> = Mutex::new(());
 
     fn create_test_clipboard() -> Option<LinuxClipboard> {
         LinuxClipboard::new().ok()
@@ -16,6 +21,9 @@ mod clipboard_tests {
     where
         F: FnOnce(&mut LinuxClipboard),
     {
+        let _guard = CLIPBOARD_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut clipboard = match create_test_clipboard() {
             Some(clipboard) => clipboard,
             None => {
@@ -190,6 +198,87 @@ mod clipboard_tests {
                 clipboard,
                 "/home/user/file.txt\nSome text\n/another/file.txt",
             );
+        });
+    }
+
+    /// Requests the clipboard as `target` from a separate X11 client, as another app would.
+    fn read_as_other_x11_app(target: &str) -> Option<Vec<u8>> {
+        use std::time::Duration;
+
+        use instant::Instant;
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::Event;
+        use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, CreateWindowAux, WindowClass};
+        use x11rb::{COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, CURRENT_TIME, NONE};
+
+        let (conn, screen) = x11rb::connect(None).unwrap();
+        let window = conn.generate_id().unwrap();
+        conn.create_window(
+            COPY_DEPTH_FROM_PARENT,
+            window,
+            conn.setup().roots[screen].root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_ONLY,
+            COPY_FROM_PARENT,
+            &CreateWindowAux::new(),
+        )
+        .unwrap();
+        let atom = |name: &str| {
+            let cookie = conn.intern_atom(false, name.as_bytes()).unwrap();
+            cookie.reply().unwrap().atom
+        };
+        let property = atom("WARP_CLIPBOARD_TEST");
+        conn.convert_selection(
+            window,
+            atom("CLIPBOARD"),
+            atom(target),
+            property,
+            CURRENT_TIME,
+        )
+        .unwrap();
+        conn.flush().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            match conn.poll_for_event().unwrap() {
+                Some(Event::SelectionNotify(event)) if event.property == NONE => return None,
+                Some(Event::SelectionNotify(_)) => {
+                    let cookie = conn
+                        .get_property(true, window, property, AtomEnum::ANY, 0, u32::MAX / 4)
+                        .unwrap();
+                    return Some(cookie.reply().unwrap().value);
+                }
+                Some(_) => {}
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        panic!("no answer to the request for `{target}`");
+    }
+
+    #[test]
+    fn test_text_is_served_under_every_advertised_type() {
+        // With a data-control compositor the clipboard is a Wayland one, which X11 can't check.
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_none() {
+            eprintln!("Skipping test - needs a plain X11 display");
+            return;
+        }
+        with_test_clipboard(|clipboard| {
+            clipboard.write(ClipboardContent::plain_text("olá".to_string()));
+            for target in [
+                "UTF8_STRING",
+                "text/plain;charset=utf-8",
+                "text/plain;charset=UTF-8",
+            ] {
+                assert_eq!(
+                    read_as_other_x11_app(target).as_deref(),
+                    Some("olá".as_bytes()),
+                    "not served as {target}"
+                );
+            }
         });
     }
 }
