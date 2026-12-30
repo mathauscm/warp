@@ -1036,20 +1036,20 @@ fn pairs(answers: &[(&str, &str)]) -> Vec<(String, String)> {
         .collect()
 }
 
+fn typed(texts: &[&str]) -> Vec<String> {
+    texts.iter().map(|text| text.to_string()).collect()
+}
+
 #[test]
-fn typed_text_answers_a_single_question() {
+fn a_question_takes_a_pick_or_the_users_own_text() {
     let questions = [form_question("Qual cor?", &["Azul", "Verde"], false)];
     assert_eq!(
-        form_question_answers(&questions, &[vec![]], 0, "  Roxo, por favor  "),
+        form_question_answers(&questions, &[vec![]], &typed(&["  Roxo, por favor  "])),
         Ok(pairs(&[("Qual cor?", "Roxo, por favor")]))
     );
     assert_eq!(
-        form_question_answers(&questions, &[vec![1]], 0, ""),
+        form_question_answers(&questions, &[vec![1]], &typed(&[""])),
         Ok(pairs(&[("Qual cor?", "Verde")]))
-    );
-    assert_eq!(
-        form_question_answers(&questions, &[vec![]], 0, "   "),
-        Err(0)
     );
 }
 
@@ -1061,74 +1061,37 @@ fn picked_options_and_typed_text_go_together() {
         true,
     )];
     assert_eq!(
-        form_question_answers(&questions, &[vec![0, 2]], 0, "e o rodapé"),
+        form_question_answers(&questions, &[vec![0, 2]], &typed(&["e o rodapé"])),
         Ok(pairs(&[("Quais telas?", "Capa, Preço, Outro: e o rodapé")]))
     );
-    let single = [form_question("Qual cor?", &["Azul"], false)];
-    assert_eq!(
-        form_question_answers(&single, &[vec![0]], 0, "mais escuro"),
-        Ok(pairs(&[("Qual cor?", "Azul, Outro: mais escuro")]))
-    );
 }
 
 #[test]
-fn typed_text_answers_the_questions_left_without_a_pick() {
+fn each_question_gets_its_own_text() {
     let questions = [
         form_question("Banco?", &["Postgres", "SQLite"], false),
         form_question("Framework?", &["Axum", "Actix"], false),
-        form_question("Deploy?", &["Fly", "AWS"], false),
     ];
     assert_eq!(
-        form_question_answers(&questions, &[vec![0], vec![], vec![1]], 2, "Tanto faz"),
+        form_question_answers(&questions, &[vec![0], vec![]], &typed(&["", "Tanto faz"])),
         Ok(pairs(&[
             ("Banco?", "Postgres"),
-            ("Framework?", "Tanto faz"),
-            ("Deploy?", "AWS"),
-        ]))
-    );
-    assert_eq!(
-        form_question_answers(&questions, &[vec![], vec![], vec![]], 0, "Decida você"),
-        Ok(pairs(&[
-            ("Banco?", "Decida você"),
-            ("Framework?", "Decida você"),
-            ("Deploy?", "Decida você"),
+            ("Framework?", "Tanto faz")
         ]))
     );
 }
 
 #[test]
-fn typed_text_joins_the_active_question_when_all_have_picks() {
-    let questions = [
-        form_question("Banco?", &["Postgres", "SQLite"], false),
-        form_question("Framework?", &["Axum", "Actix"], false),
-    ];
-    assert_eq!(
-        form_question_answers(&questions, &[vec![1], vec![0]], 1, "com tracing"),
-        Ok(pairs(&[
-            ("Banco?", "SQLite"),
-            ("Framework?", "Axum, Outro: com tracing"),
-        ]))
-    );
-    assert_eq!(
-        form_question_answers(&questions, &[vec![1], vec![0]], 7, "x"),
-        Ok(pairs(&[
-            ("Banco?", "SQLite"),
-            ("Framework?", "Axum, Outro: x")
-        ]))
-    );
-}
-
-#[test]
-fn without_typed_text_every_question_needs_a_pick() {
+fn every_question_needs_an_answer() {
     let questions = [
         form_question("Banco?", &["Postgres"], false),
         form_question("Framework?", &["Axum"], false),
     ];
     assert_eq!(
-        form_question_answers(&questions, &[vec![0], vec![]], 0, ""),
+        form_question_answers(&questions, &[vec![0], vec![]], &typed(&["", "  "])),
         Err(1)
     );
-    assert_eq!(form_question_answers(&questions, &[], 0, ""), Err(0));
+    assert_eq!(form_question_answers(&questions, &[], &[]), Err(0));
 }
 
 #[test]
@@ -1142,7 +1105,7 @@ fn form_answers_build_the_cli_reply() {
         }],
     });
     let questions = [form_question("Qual cor?", &["Azul", "Verde"], false)];
-    let answers = form_question_answers(&questions, &[vec![]], 0, "Roxo").unwrap();
+    let answers = form_question_answers(&questions, &[vec![]], &typed(&["Roxo"])).unwrap();
     let reply = crate::protocol::question_answers(&input, &answers, Some("toolu_1"));
     assert_eq!(reply["behavior"], "allow");
     assert_eq!(
