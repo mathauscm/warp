@@ -3,6 +3,7 @@ members = [
   "crates/*",
   "app",
 ]
+exclude = ["third_party"]
 resolver = "2"
 
 # Include all members except serve-wasm (since it's a helper helper for serving
@@ -562,6 +563,11 @@ inherits = "dev"
 opt-level = "s"
 
 [patch.crates-io]
+# arboard 3.6.1 plus https://github.com/1Password/arboard/pull/261. On X11 (which includes GNOME
+# under Wayland) it advertises text as `text/plain;charset=UTF-8` but answers requests for it with
+# nothing, so Chrome pastes an empty string. Drop this once a release has the fix.
+arboard = { path = "third_party/arboard" }
+
 # Pinned to the merge commit of servo/core-foundation-rs#746, which fixes a
 # double-retain bug in `CTFontCollection::get_descriptors` that leaks the
 # CoreText font-descriptor NSArray on every call. The fix is not yet in any
