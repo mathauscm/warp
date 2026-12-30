@@ -275,7 +275,7 @@ fn turn_rows(
         matches!(
             &items[index],
             TimelineItem::Notice(notice)
-                if matches!(notice.kind, NoticeKind::Interrupted | NoticeKind::Error(_))
+                if matches!(notice.kind, NoticeKind::Interrupted | NoticeKind::Error(_) | NoticeKind::LoginRequired)
         )
     });
     let failed = has_failure_notice || end.is_some_and(|end| end.is_error);
@@ -382,7 +382,9 @@ fn is_pinned(item: &TimelineItem) -> bool {
             NoticeKind::Compacted { .. }
             | NoticeKind::CompactSummary(_)
             | NoticeKind::Interrupted
-            | NoticeKind::Error(_) => true,
+            | NoticeKind::Error(_)
+            | NoticeKind::LoginRequired
+            | NoticeKind::ForkedFrom(_) => true,
             NoticeKind::Info(_) => false,
         },
         TimelineItem::User(_)

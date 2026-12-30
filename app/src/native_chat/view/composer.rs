@@ -5,6 +5,7 @@ mod cards;
 pub(super) mod git_status;
 mod logic;
 mod popovers;
+mod voice_bar;
 mod widgets;
 
 use std::collections::HashMap;
@@ -15,11 +16,12 @@ use std::time::Duration;
 use base64::Engine as _;
 use claude_chat::artifacts::{ArtifactKind, kind_label_pt};
 use claude_chat::attachments::{self, AttachmentKind, FileDelivery, ListedFile};
+use claude_chat::history::BASH_MODE_COMMAND;
 use claude_chat::inline::{self, DraftAttachment, DraftContent, TokenId, TokenKind};
-use claude_chat::presentation;
 use claude_chat::protocol::{OutgoingDocument, OutgoingImage};
 use claude_chat::reducer::{ConversationChange, ConversationStatus};
 use claude_chat::timeline::{PendingRequest, PendingRequestKind, TimelineItem};
+use claude_chat::{presentation, shell};
 use instant::Instant;
 use pathfinder_color::ColorU;
 use string_offset::{ByteOffset, CharOffset};
@@ -47,8 +49,9 @@ use warpui::{
 };
 
 use self::logic::{CommandEntry, UiCommand};
+use self::voice_bar::{VoiceBarMouse, VoiceSound};
 use self::widgets::{Look, icon, with_alpha};
-use super::SidePanelSection;
+use super::{ClaudeChatView, ClaudeChatViewAction, SidePanelSection};
 use crate::editor::{
     CursorColors, EditorOptions, EditorView, Event as EditorEvent, PlainTextEditorViewAction,
     PropagateAndNoOpNavigationKeys, TextColors, TextOptions, TextStyleOperation,
@@ -64,7 +67,7 @@ const MENTION_CHIP_HEIGHT: f32 = 24.;
 const MENTION_CHIPS_INSET: f32 = 14.;
 /// Space between the mention pills and the box's top edge.
 const MENTION_CHIPS_OFFSET: f32 = 6.;
-const PLACEHOLDER: &str = "Digite / para comandos";
+const PLACEHOLDER: &str = "Digite / para comandos ou ! para rodar no terminal";
 const PLACEHOLDER_PERMISSION: &str = "Digite para negar e dizer o que fazer";
 const PLACEHOLDER_QUESTION: &str =
     "Escreva outra resposta, ou deixe vazio para usar a opção marcada";
@@ -90,6 +93,10 @@ const VOICE_NOT_ALLOWED_MESSAGE: &str = "A sua conta Warp não permite entrada p
 const POPOVER_REOPEN_GUARD: Duration = Duration::from_millis(300);
 const SLIDER_SETTLE_DURATION: Duration = Duration::from_millis(160);
 const SLIDER_FRAME: Duration = Duration::from_millis(16);
+const VOICE_FRAME: Duration = Duration::from_millis(50);
+/// More than the bars that fit in the widest composer.
+#[cfg(feature = "voice_input")]
+const VOICE_LEVELS: usize = 400;
 /// Rows of the "/" and "@" menus shown at once.
 const MENU_VISIBLE_ROWS: usize = 8;
 /// Upper bounds of the lists that keep a mouse state per row.
@@ -113,6 +120,7 @@ const BAR_MINIMAL_MODEL_MAX_WIDTH: f32 = 56.;
 /// How often the bar's git status is read again between Claude's turns.
 const GIT_POLL_INTERVAL: Duration = Duration::from_secs(15);
 const QUEUED_PREVIEW_CHARS: usize = 160;
+const SHELL_WITH_ATTACHMENTS: &str = "Remova os anexos para rodar o comando.";
 const QUEUED_ALREADY_SENT: &str = "A mensagem já começou a ser lida.";
 /// How much shorter than a line an attachment's token is, in font sizes. The text layout pads a
 /// bordered run by a fifth of the font size, so this leaves a tenth of it between the tokens of
@@ -179,6 +187,8 @@ pub enum ComposerAction {
     SetEffort(usize),
     /// Starts or stops dictation.
     ToggleVoice,
+    /// Ends dictation without inserting any text.
+    DiscardVoice,
     ToggleArtifactKindMenu,
     RemoveArtifactKind,
     ResetEffort,
@@ -416,6 +426,8 @@ struct MouseStates {
     git: MouseStateHandle,
     git_repos: Vec<MouseStateHandle>,
     mic: MouseStateHandle,
+    discard_voice: MouseStateHandle,
+    finish_voice: MouseStateHandle,
     artifact_kind: MouseStateHandle,
     remove_artifact_kind: MouseStateHandle,
     send: MouseStateHandle,
@@ -448,6 +460,8 @@ impl Default for MouseStates {
             git: Default::default(),
             git_repos: handles(MAX_CHIPS),
             mic: Default::default(),
+            discard_voice: Default::default(),
+            finish_voice: Default::default(),
             artifact_kind: Default::default(),
             remove_artifact_kind: Default::default(),
             send: Default::default(),
@@ -538,6 +552,21 @@ fn register_bindings(app: &mut AppContext) {
         ComposerAction::CycleMode,
         id!(EDITOR_FLAG),
     )]);
+    // On macOS, ⌘D already splits every kind of pane, and Ctrl+D deletes forward in text fields.
+    if !cfg!(target_os = "macos") {
+        app.register_fixed_bindings([
+            FixedBinding::new(
+                "ctrl-d",
+                ClaudeChatViewAction::SplitTerminal,
+                id!(EDITOR_FLAG),
+            ),
+            FixedBinding::new(
+                "ctrl-d",
+                ClaudeChatViewAction::SplitTerminal,
+                id!(ClaudeChatView::ui_name()),
+            ),
+        ]);
+    }
     for digit in 1..=9usize {
         app.register_fixed_bindings([FixedBinding::new(
             format!("{digit}"),
@@ -1305,10 +1334,15 @@ impl ComposerView {
                 is_listening,
                 is_transcribing,
             } => {
+                let was_listening = self.voice.is_listening;
                 self.voice = VoiceState {
                     is_listening: *is_listening,
                     is_transcribing: *is_transcribing,
                 };
+                if self.voice.is_listening && !was_listening {
+                    self.close_popovers(ctx);
+                    self.animate_voice(ctx);
+                }
                 ctx.notify();
             }
             EditorEvent::DroppedImageFiles(paths) | EditorEvent::DroppedFiles(paths) => {
@@ -1544,7 +1578,9 @@ impl ComposerView {
                 matches,
                 selected,
             })
-        } else if let Some((at, query)) = logic::mention_query(&text) {
+        } else if let Some((at, query)) = logic::mention_query(&text)
+            && shell::parse_input(&text).is_none()
+        {
             match self.menu.take() {
                 Some(Menu::Files {
                     query: old_query,
@@ -1696,6 +1732,17 @@ impl ComposerView {
 
     fn submit(&mut self, ctx: &mut ViewContext<Self>) {
         let text = self.buffer_text(ctx);
+        if let Some(command) = shell::parse_input(&text) {
+            if self.has_attachments() {
+                self.show_notice(SHELL_WITH_ATTACHMENTS, ctx);
+                return;
+            }
+            let command = command.to_owned();
+            self.session
+                .update(ctx, |session, ctx| session.run_shell_command(command, ctx));
+            self.clear_text(ctx);
+            return;
+        }
         if let Some(request) = self.first_pending(ctx) {
             match request.kind {
                 PendingRequestKind::Permission { .. } => {
@@ -2108,7 +2155,14 @@ impl ComposerView {
         let text = self
             .editor
             .read(ctx, |editor, _| editor.clipboard_text_content(content));
-        if inline::is_large_paste(&text) {
+        let is_shell_command = if self.is_editor_empty {
+            shell::parse_input(&text).is_some()
+        } else {
+            self.buffer_text(ctx)
+                .trim_start()
+                .starts_with(BASH_MODE_COMMAND)
+        };
+        if inline::is_large_paste(&text) && !is_shell_command {
             self.add_pasted(text, ctx);
             return;
         }
@@ -2118,6 +2172,11 @@ impl ComposerView {
     }
 
     fn pick_files(&mut self, ctx: &mut ViewContext<Self>) {
+        let mut config = FilePickerConfiguration::new().allow_multi_select();
+        // Elsewhere, a picker that allows folders can't choose files.
+        if cfg!(target_os = "macos") {
+            config = config.allow_folder();
+        }
         ctx.open_file_picker(
             move |result, ctx| {
                 let Ok(paths) = result else { return };
@@ -2125,9 +2184,7 @@ impl ComposerView {
                     handle.update(ctx, |me, ctx| me.attach_paths(paths, ctx));
                 }
             },
-            FilePickerConfiguration::new()
-                .allow_folder()
-                .allow_multi_select(),
+            config,
         );
     }
 
@@ -2401,6 +2458,41 @@ impl ComposerView {
         let _ = ctx;
     }
 
+    fn discard_voice(&mut self, ctx: &mut ViewContext<Self>) {
+        #[cfg(feature = "voice_input")]
+        self.editor
+            .update(ctx, |editor, ctx| editor.discard_voice_input(ctx));
+        #[cfg(not(feature = "voice_input"))]
+        let _ = ctx;
+    }
+
+    /// Redraws the sound picked up until the recording ends.
+    fn animate_voice(&mut self, ctx: &mut ViewContext<Self>) {
+        ctx.notify();
+        ctx.spawn(Timer::after(VOICE_FRAME), |me, _, ctx| {
+            if me.voice.is_listening {
+                me.animate_voice(ctx);
+            }
+        });
+    }
+
+    fn voice_sound(&self, app: &AppContext) -> Option<VoiceSound> {
+        #[cfg(feature = "voice_input")]
+        if self.voice.is_listening {
+            let voice_input = voice_input::VoiceInput::as_ref(app);
+            return Some(VoiceSound {
+                elapsed: voice_input
+                    .start_time()
+                    .map(|start| start.elapsed())
+                    .unwrap_or_default(),
+                levels: voice_input.latest_levels(VOICE_LEVELS),
+            });
+        }
+        #[cfg(not(feature = "voice_input"))]
+        let _ = app;
+        voice_bar::dev_sound()
+    }
+
     fn animate_slider_settle(&mut self, ctx: &mut ViewContext<Self>) {
         ctx.notify();
         if self
@@ -2458,18 +2550,29 @@ impl ComposerView {
             .finish(),
         );
 
-        column.add_child(
-            Container::new(self.render_bar(look, app))
-                .with_padding_top(8.)
-                .finish(),
-        );
+        let sound = self.voice_sound(app);
+        let bar = if sound.is_some() || self.voice.is_transcribing {
+            let mouse = VoiceBarMouse {
+                discard: self.mouse.discard_voice.clone(),
+                finish: self.mouse.finish_voice.clone(),
+            };
+            voice_bar::render_voice_bar(look, mouse, sound)
+        } else {
+            self.render_bar(look, app)
+        };
+        column.add_child(Container::new(bar).with_padding_top(8.).finish());
 
+        let border_color = if shell::parse_input(&self.buffer_text(app)).is_some() {
+            palette.accent.0
+        } else {
+            palette.border.0
+        };
         let card = Container::new(column.finish())
             .with_padding_top(sizes.composer_padding + 2.)
             .with_padding_bottom(sizes.composer_padding - 2.)
             .with_horizontal_padding(sizes.composer_padding)
             .with_background_color(palette.surface.0)
-            .with_border(Border::all(1.).with_border_color(palette.border.0))
+            .with_border(Border::all(1.).with_border_color(border_color))
             .with_corner_radius(look.radius(sizes.composer_radius))
             .with_drop_shadow(DropShadow {
                 color: palette.shadow.0,
@@ -2481,42 +2584,18 @@ impl ComposerView {
         SavePosition::new(card, &self.position_id("box")).finish()
     }
 
-    /// The dictation button: a microphone, a stop button while listening, dots while the audio is
-    /// transcribed.
     fn render_mic_button(&self, look: &Look) -> Box<dyn Element> {
         let look = look.clone();
-        let voice = self.voice;
         let size = look.sizes.button_size;
         Hoverable::new(self.mouse.mic.clone(), move |state| {
             let palette = &look.palette;
-            let hovered = state.is_hovered();
-            let (warp_icon, color, background) = if voice.is_listening {
-                (
-                    WarpIcon::StopFilled,
-                    palette.on_accent.0,
-                    Some(palette.error.0),
-                )
-            } else if voice.is_transcribing {
-                (
-                    WarpIcon::DotsHorizontal,
-                    palette.accent.0,
-                    Some(palette.surface_hover.0),
-                )
-            } else if hovered {
-                (
-                    WarpIcon::Microphone,
-                    palette.text.0,
-                    Some(palette.surface_hover.0),
-                )
+            let (color, background) = if state.is_hovered() {
+                (palette.text.0, Some(palette.surface_hover.0))
             } else {
-                (WarpIcon::Microphone, palette.text_muted.0, None)
+                (palette.text_muted.0, None)
             };
-            let icon_size = if voice.is_listening {
-                look.sizes.small_icon_size - 1.
-            } else {
-                look.sizes.icon_size
-            };
-            let mut container = Container::new(icon(warp_icon, color, icon_size))
+            let icon_size = look.sizes.icon_size;
+            let mut container = Container::new(icon(WarpIcon::Microphone, color, icon_size))
                 .with_uniform_padding((size - icon_size) / 2.)
                 .with_corner_radius(look.radius(size / 2.));
             if let Some(background) = background {
@@ -3702,6 +3781,7 @@ impl TypedActionView for ComposerView {
             }
             ComposerAction::SetEffort(index) => self.set_effort_level(*index, ctx),
             ComposerAction::ToggleVoice => self.toggle_voice(ctx),
+            ComposerAction::DiscardVoice => self.discard_voice(ctx),
             ComposerAction::ToggleArtifactKindMenu => {
                 if self.is_artifact_kind_menu_open {
                     self.close_popovers(ctx);

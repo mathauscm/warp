@@ -40,6 +40,8 @@ fn describe(items: &[TimelineItem]) -> Vec<String> {
                     NoticeKind::CompactSummary(_) => "compact summary".to_owned(),
                     NoticeKind::Interrupted => "interrupted".to_owned(),
                     NoticeKind::Error(error) => format!("error {error}"),
+                    NoticeKind::LoginRequired => "login required".to_owned(),
+                    NoticeKind::ForkedFrom(title) => format!("forked from {title}"),
                     NoticeKind::Info(info) => format!("info {info}"),
                 },
                 TimelineItem::TurnEnd(summary) => {
@@ -637,6 +639,8 @@ fn loads_real_transcripts() {
                         NoticeKind::CompactSummary(_) => "notice summary".to_owned(),
                         NoticeKind::Interrupted => "notice interrupted".to_owned(),
                         NoticeKind::Error(_) => "notice error".to_owned(),
+                        NoticeKind::LoginRequired => "notice login".to_owned(),
+                        NoticeKind::ForkedFrom(_) => "notice fork".to_owned(),
                         NoticeKind::Info(_) => "notice info".to_owned(),
                     },
                     TimelineItem::User(message) if message.command.is_some() => {

@@ -452,6 +452,22 @@ fn moves_text_typed_inside_a_token_after_it() {
 }
 
 #[test]
+fn edits_beside_a_neighboring_token_leave_it_alone() {
+    let first = "[Arquivo 1: a.txt] ";
+    let both = "[Arquivo 2: b.txt] [Arquivo 1: a.txt] ";
+    assert_eq!(
+        move_insertion_out_of_token(first, both, &find_tokens(first)),
+        None
+    );
+    assert_eq!(token_remnant(both, first), None);
+    assert_eq!(token_remnant(both, "[Arquivo 2: b.txt] "), None);
+    assert_eq!(
+        token_remnant(both, "[Arquivo 2: b.txt [Arquivo 1: a.txt] "),
+        Some((id(TokenKind::File, 2), 0..17))
+    );
+}
+
+#[test]
 fn editor_tokens_wrap_whole_and_still_parse() {
     let token = editor_token_text(id(TokenKind::Pasted, 2), "3 linhas");
     assert_eq!(

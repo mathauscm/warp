@@ -3,6 +3,7 @@
 //! conversation it builds, and the requests the UI answers. Views observe it through
 //! [`ClaudeChatSessionEvent`]s.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
@@ -21,13 +22,14 @@ use claude_chat::reducer::{
     ControlReply, Conversation, ConversationChange, ConversationStatus, ReplyPayload,
     RequestDecision,
 };
+use claude_chat::shell::{self, ShellEvent, ShellProcess};
 use claude_chat::timeline::{ImageAttachment, PendingRequestKind, TimelineItem};
 use serde_json::{Value, json};
 use warpui::r#async::Timer;
 use warpui::{Entity, ModelContext, SingletonEntity};
 
-use super::ChatWorkspace;
 use super::provider::{self, ChatProvider, ChatProviderSettings};
+use super::{ChatFork, ChatWorkspace, ForkKind};
 use crate::claude_threads;
 use crate::terminal::local_shell::LocalShellState;
 
@@ -43,6 +45,11 @@ const DEFAULT_PERMISSION_MODE: &str = "default";
 /// prompt, a headless CLI introduces itself as a generic "Claude agent" instead of Claude Code.
 const APPEND_SYSTEM_PROMPT: &str =
     "You are running inside Picolas Code, a desktop app with a native chat UI for Claude Code.";
+/// Added to both CLIs' instructions, so they offer [`ClaudeChatSession::run_shell_command`].
+const SHELL_INSTRUCTIONS: &str = "If you need the user to run a shell command themselves (like a \
+    login), suggest they paste `! <command>` in the chat's message box: it runs right there, in \
+    the chat's folder, and its output lands in this conversation. It has no terminal or stdin, so \
+    commands that prompt for input need a real terminal.";
 /// Codex's counterpart of [`APPEND_SYSTEM_PROMPT`], sent as developer instructions.
 const CODEX_INSTRUCTIONS: &str =
     "You are running inside Picolas Code, a desktop app with a native chat UI for Codex.";
@@ -140,6 +147,8 @@ pub struct ClaudeChatSession {
     /// Whether a message was sent since this chat opened, which saves its conversation.
     has_sent: bool,
     title: Option<String>,
+    /// The conversation this one starts from a copy of, until its first turn saves the copy.
+    fork: Option<ChatFork>,
     conversation: Conversation,
     tracker: claude_chat::reducer::RequestTracker,
     process: Option<ClaudeProcess>,
@@ -161,6 +170,41 @@ pub struct ClaudeChatSession {
     /// CLI answers it.
     restoring_permission_mode: Option<String>,
     artifacts: ArtifactStore,
+    /// The shell commands the user is running, by the uuid of their message.
+    shells: HashMap<String, ShellRun>,
+    /// The `PATH` the CLI was started with.
+    path_env: Option<String>,
+    login: LoginState,
+    /// The `claude auth` command running, if any.
+    auth_process: Option<ShellProcess>,
+    /// Bumped with every `claude auth` command, so one that was replaced is ignored.
+    auth_generation: u64,
+    /// Whether the last turn was already sent again after a login failure, which is only tried
+    /// once without asking.
+    has_retried_login: bool,
+    /// The last message sent, until its turn succeeds, to send again after logging in.
+    last_sent: Option<SentMessage>,
+}
+
+/// How signing in from the chat is going.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginState {
+    Idle,
+    /// Waiting for the user to finish in the browser.
+    SigningIn,
+    Failed,
+}
+
+struct SentMessage {
+    uuid: String,
+    instructions: Option<String>,
+    message: ComposedMessage,
+}
+
+struct ShellRun {
+    command: String,
+    /// `None` until the shell's `PATH` is known.
+    process: Option<ShellProcess>,
 }
 
 impl ClaudeChatSession {
@@ -176,15 +220,17 @@ impl ClaudeChatSession {
         session_id: Option<String>,
         ctx: &mut ModelContext<Self>,
     ) -> Self {
-        Self::new_with_provider(ChatProvider::Claude, cwd, workspace, session_id, ctx)
+        Self::new_with_provider(ChatProvider::Claude, cwd, workspace, session_id, None, ctx)
     }
 
     /// [`Self::new_in_workspace`] driving `provider`'s CLI. A Codex `session_id` is its thread id.
+    /// With `fork`, a new Claude chat starts from a copy of that conversation.
     pub fn new_with_provider(
         provider: ChatProvider,
         cwd: PathBuf,
         workspace: Option<ChatWorkspace>,
         session_id: Option<String>,
+        fork: Option<ChatFork>,
         ctx: &mut ModelContext<Self>,
     ) -> Self {
         let transcript = session_id
@@ -212,7 +258,8 @@ impl ClaudeChatSession {
             session_id: session_id.clone(),
             resume,
             has_sent: false,
-            title: None,
+            title: fork.as_ref().map(ChatFork::chat_title),
+            fork,
             conversation: Conversation::new(Some(session_id)),
             tracker: Default::default(),
             process: None,
@@ -227,11 +274,19 @@ impl ClaudeChatSession {
             startup_permission_mode,
             restoring_permission_mode: None,
             artifacts: ArtifactStore::new(artifacts_root()),
+            shells: HashMap::new(),
+            path_env: None,
+            login: LoginState::Idle,
+            auth_process: None,
+            auth_generation: 0,
+            has_retried_login: false,
+            last_sent: None,
         };
         session.assume_startup_permission_mode();
         if let Some(path) = transcript.or_else(|| dev_history(&session.cwd, resume)) {
             session.load_history(path, ctx);
         }
+        session.load_fork(ctx);
         session.start(ctx);
         session
     }
@@ -276,6 +331,11 @@ impl ClaudeChatSession {
     /// first message.
     pub fn has_transcript(&self) -> bool {
         self.resume || self.has_sent
+    }
+
+    /// Whether another chat can start from a copy of this conversation.
+    pub fn can_fork(&self) -> bool {
+        self.provider == ChatProvider::Claude && self.has_transcript()
     }
 
     pub fn title(&self) -> Option<&str> {
@@ -331,6 +391,7 @@ impl ClaudeChatSession {
             return;
         };
         let mut config = SpawnConfig::new(claude_path, self.cwd.clone());
+        self.path_env = path_env.clone();
         config.path_env = path_env;
         config.model = self.model_override.clone();
         config.effort = self.effort_override.clone();
@@ -341,6 +402,11 @@ impl ClaudeChatSession {
             config.resume = Some(self.session_id.clone());
         } else {
             config.session_id = Some(self.session_id.clone());
+            if let Some(fork) = &self.fork {
+                config.resume = Some(fork.session_id.clone());
+                config.resume_session_at = fork.at.clone();
+                config.fork_session = true;
+            }
         }
         if !self.cwd.is_dir() {
             self.fail_to_start(missing_folder_message(&self.cwd), ctx);
@@ -356,12 +422,22 @@ impl ClaudeChatSession {
                 return;
             }
         };
+        // What a process replaced by a newer one still says is about a chat that moved on.
+        let generation = self.start_generation;
         ctx.spawn_stream_local(
             process.messages(),
-            |me, message, ctx| me.on_message(message, ctx),
+            move |me, message, ctx| {
+                if me.start_generation == generation {
+                    me.on_message(message, ctx)
+                }
+            },
             |_, _| {},
         );
-        ctx.spawn(driver, |me, status, ctx| me.on_process_exit(status, ctx));
+        ctx.spawn(driver, move |me, status, ctx| {
+            if me.start_generation == generation {
+                me.on_process_exit(status, ctx)
+            }
+        });
         self.process = Some(process);
         self.state = ProcessState::Running;
         ctx.emit(ClaudeChatSessionEvent::ProcessStateChanged);
@@ -417,12 +493,21 @@ impl ClaudeChatSession {
                 return;
             }
         };
+        let generation = self.start_generation;
         ctx.spawn_stream_local(
             process.messages(),
-            |me, message, ctx| me.on_codex_message(message, ctx),
+            move |me, message, ctx| {
+                if me.start_generation == generation {
+                    me.on_codex_message(message, ctx)
+                }
+            },
             |_, _| {},
         );
-        ctx.spawn(driver, |me, status, ctx| me.on_process_exit(status, ctx));
+        ctx.spawn(driver, move |me, status, ctx| {
+            if me.start_generation == generation {
+                me.on_process_exit(status, ctx)
+            }
+        });
         self.codex_process = Some(process);
         self.state = ProcessState::Running;
         ctx.emit(ClaudeChatSessionEvent::ProcessStateChanged);
@@ -454,10 +539,10 @@ impl ClaudeChatSession {
             .unwrap_or_else(|| "default".to_owned());
         config.developer_instructions = Some(match &self.workspace {
             Some(workspace) => format!(
-                "{CODEX_INSTRUCTIONS} {}",
+                "{CODEX_INSTRUCTIONS} {SHELL_INSTRUCTIONS} {}",
                 workspace.system_prompt(&self.cwd)
             ),
-            None => CODEX_INSTRUCTIONS.to_owned(),
+            None => format!("{CODEX_INSTRUCTIONS} {SHELL_INSTRUCTIONS}"),
         });
         let mut client = CodexClient::new(config);
         let handshake = client.start();
@@ -548,10 +633,10 @@ impl ClaudeChatSession {
     fn append_system_prompt(&self) -> String {
         match &self.workspace {
             Some(workspace) => format!(
-                "{APPEND_SYSTEM_PROMPT} {}",
+                "{APPEND_SYSTEM_PROMPT} {SHELL_INSTRUCTIONS} {}",
                 workspace.system_prompt(&self.cwd)
             ),
-            None => APPEND_SYSTEM_PROMPT.to_owned(),
+            None => format!("{APPEND_SYSTEM_PROMPT} {SHELL_INSTRUCTIONS}"),
         }
     }
 
@@ -593,13 +678,15 @@ impl ClaudeChatSession {
 
     /// Ends Claude's process right away, like when the conversation is deleted, so it can't write
     /// to the transcript afterwards.
-    pub fn kill(&self) {
+    pub fn kill(&mut self) {
         if let Some(process) = &self.process {
             process.kill();
         }
         if let Some(process) = &self.codex_process {
             process.kill();
         }
+        // Dropped, so their end doesn't send a message that starts Claude again.
+        self.shells.clear();
     }
 
     /// Starts Claude again after it exited, resuming the same conversation.
@@ -615,13 +702,17 @@ impl ClaudeChatSession {
         {
             self.load_history(path, ctx);
         }
+        if !self.resume {
+            self.load_fork(ctx);
+        }
         ctx.emit(ClaudeChatSessionEvent::Changed(Vec::new()));
         self.start(ctx);
     }
 
     /// Moves a chat that hasn't started its conversation to another folder.
     pub fn change_cwd(&mut self, cwd: PathBuf, ctx: &mut ModelContext<Self>) {
-        if self.has_transcript() || cwd == self.cwd {
+        // A fork can only read the conversation it copies from that conversation's folder.
+        if self.has_transcript() || self.fork.is_some() || cwd == self.cwd {
             return;
         }
         self.cwd = cwd;
@@ -650,7 +741,7 @@ impl ClaudeChatSession {
         model: Option<String>,
         ctx: &mut ModelContext<Self>,
     ) -> bool {
-        if self.has_transcript() {
+        if self.has_transcript() || (self.fork.is_some() && provider != self.provider) {
             return false;
         }
         if provider == self.provider {
@@ -680,6 +771,7 @@ impl ClaudeChatSession {
             self.startup_permission_mode = Some(mode);
         }
         self.restoring_permission_mode = None;
+        self.shells.clear();
         self.conversation = Conversation::new(Some(self.session_id.clone()));
         self.assume_startup_permission_mode();
     }
@@ -742,6 +834,38 @@ impl ClaudeChatSession {
             }
         }
         ctx.emit(ClaudeChatSessionEvent::HistoryLoaded);
+    }
+
+    /// Shows what a chat that hasn't sent anything yet starts from.
+    fn load_fork(&mut self, ctx: &mut ModelContext<Self>) {
+        let Some(fork) = self.fork.clone() else {
+            return;
+        };
+        let source = match fork.kind {
+            ForkKind::Branch => transcript_path(self.provider, &self.cwd, &fork.session_id),
+            ForkKind::SideChat => None,
+        };
+        let Some(path) = source else {
+            let changes = self.conversation.note_fork(fork.title);
+            self.apply_changes(changes, ctx);
+            return;
+        };
+        self.history_loaded = false;
+        ctx.spawn(
+            async move { history::load_transcript(&path) },
+            move |me, loaded, ctx| {
+                let loaded = loaded.map(|mut transcript| {
+                    if let Some(at) = &fork.at {
+                        history::truncate_after_answer(&mut transcript.items, at);
+                    }
+                    transcript.title = None;
+                    transcript
+                });
+                me.on_history_loaded(loaded, ctx);
+                let changes = me.conversation.note_fork(fork.title);
+                me.apply_changes(changes, ctx);
+            },
+        );
     }
 
     fn poll_mcp_status(&mut self, attempts_left: usize, ctx: &mut ModelContext<Self>) {
@@ -843,6 +967,17 @@ impl ClaudeChatSession {
         if self.provider == ChatProvider::Claude {
             self.refresh_context_usage(ctx);
             self.refresh_usage(ctx);
+            if self.conversation.needs_login() {
+                self.on_login_missing(ctx);
+                return;
+            }
+            self.has_retried_login = false;
+            self.last_sent = None;
+            // The copy is on disk now, so it can be named apart from the original.
+            if let Some(fork) = self.fork.take() {
+                let title = self.title.clone().unwrap_or_else(|| fork.chat_title());
+                self.rename(title, ctx);
+            }
         }
         if self.title.is_none()
             && let Some(title) = self.first_prompt_title()
@@ -1045,10 +1180,28 @@ impl ClaudeChatSession {
         message: ComposedMessage,
         ctx: &mut ModelContext<Self>,
     ) -> String {
+        let uuid = uuid::Uuid::new_v4().to_string();
+        self.send_as(uuid.clone(), instructions, message, ctx);
+        uuid
+    }
+
+    fn send_as(
+        &mut self,
+        uuid: String,
+        instructions: Option<&str>,
+        message: ComposedMessage,
+        ctx: &mut ModelContext<Self>,
+    ) {
         if !self.has_process() && matches!(self.state, ProcessState::Exited { .. }) {
             self.restart(ctx);
         }
-        let uuid = uuid::Uuid::new_v4().to_string();
+        if self.provider == ChatProvider::Claude {
+            self.last_sent = Some(SentMessage {
+                uuid: uuid.clone(),
+                instructions: instructions.map(str::to_owned),
+                message: message.clone(),
+            });
+        }
         let ComposedMessage {
             mut blocks,
             text,
@@ -1093,7 +1246,233 @@ impl ClaudeChatSession {
             self.remember_permission_mode();
             ctx.emit(ClaudeChatSessionEvent::SessionIdAssigned);
         }
-        uuid
+    }
+
+    // --- login ------------------------------------------------------------------------------
+
+    pub fn login_state(&self) -> LoginState {
+        self.login
+    }
+
+    /// A CLI that has been running for a while can lose its login while the one saved on this
+    /// computer is fine, like after another Claude Code renewed it. Starting it again picks the
+    /// saved one up, so that's tried once before asking the user.
+    fn on_login_missing(&mut self, ctx: &mut ModelContext<Self>) {
+        if self.has_retried_login {
+            return;
+        }
+        self.has_retried_login = true;
+        self.run_auth_command("status", ctx, |me, is_logged_in, ctx| {
+            if is_logged_in && me.conversation.needs_login() {
+                me.retry_after_login(ctx);
+            }
+        });
+    }
+
+    /// Opens Claude's sign-in page in the browser, and sends the last message again once the user
+    /// is done there.
+    pub fn sign_in(&mut self, ctx: &mut ModelContext<Self>) {
+        self.set_login_state(LoginState::SigningIn, ctx);
+        self.run_auth_command("login", ctx, |me, is_logged_in, ctx| {
+            if is_logged_in {
+                me.retry_after_login(ctx);
+            } else {
+                me.set_login_state(LoginState::Failed, ctx);
+            }
+        });
+    }
+
+    /// Starts the CLI again, which reads the saved login, and sends the message that failed.
+    pub fn retry_after_login(&mut self, ctx: &mut ModelContext<Self>) {
+        self.auth_process = None;
+        self.set_login_state(LoginState::Idle, ctx);
+        self.stop();
+        self.resume = transcript_path(self.provider, &self.cwd, &self.session_id).is_some();
+        self.startup_permission_mode = self.conversation.session().permission_mode.clone();
+        self.queued_lines.clear();
+        self.start(ctx);
+        match self.last_sent.take() {
+            Some(sent) => {
+                let changes = self.conversation.remove_failed_turn(&sent.uuid);
+                self.apply_changes(changes, ctx);
+                let uuid = uuid::Uuid::new_v4().to_string();
+                self.send_as(uuid, sent.instructions.as_deref(), sent.message, ctx);
+            }
+            None => {
+                let changes = self.conversation.clear_login_notice();
+                self.apply_changes(changes, ctx);
+            }
+        }
+    }
+
+    fn set_login_state(&mut self, state: LoginState, ctx: &mut ModelContext<Self>) {
+        self.login = state;
+        ctx.emit(ClaudeChatSessionEvent::ProcessStateChanged);
+    }
+
+    /// Runs `claude auth <subcommand>`, replacing the one running, and reports whether it
+    /// succeeded.
+    fn run_auth_command(
+        &mut self,
+        subcommand: &str,
+        ctx: &mut ModelContext<Self>,
+        on_exit: impl FnOnce(&mut Self, bool, &mut ModelContext<Self>) + 'static,
+    ) {
+        let spawned = process::find_claude(self.path_env.as_deref()).and_then(|claude| {
+            let quoted = shell_quoted(&claude.to_string_lossy());
+            let command = if cfg!(windows) {
+                format!("& {quoted} auth {subcommand}")
+            } else {
+                format!("{quoted} auth {subcommand}")
+            };
+            shell::spawn(
+                &user_shell(ctx),
+                &command,
+                &self.cwd,
+                self.path_env.as_deref(),
+            )
+            .inspect_err(|err| log::warn!("Native chat: couldn't run claude auth: {err}"))
+            .ok()
+        });
+        let Some((process, driver)) = spawned else {
+            on_exit(self, false, ctx);
+            return;
+        };
+        let events = process.events();
+        self.auth_process = Some(process);
+        self.auth_generation += 1;
+        let generation = self.auth_generation;
+        ctx.spawn(driver, |_, (), _| {});
+        let mut on_exit = Some(on_exit);
+        ctx.spawn_stream_local(
+            events,
+            move |me, event, ctx| {
+                if let ShellEvent::Exited { exit_code, .. } = event
+                    && me.auth_generation == generation
+                    && let Some(on_exit) = on_exit.take()
+                {
+                    me.auth_process = None;
+                    on_exit(me, exit_code == Some(0), ctx);
+                }
+            },
+            |_, _| {},
+        );
+    }
+
+    // --- shell commands ---------------------------------------------------------------------
+
+    /// Runs `command` in the user's shell, in the chat's folder, and sends Claude what it printed
+    /// once it ends.
+    pub fn run_shell_command(&mut self, command: String, ctx: &mut ModelContext<Self>) {
+        let uuid = uuid::Uuid::new_v4().to_string();
+        let changes = self
+            .conversation
+            .start_shell_command(&uuid, &command, SystemTime::now());
+        self.shells.insert(
+            uuid.clone(),
+            ShellRun {
+                command,
+                process: None,
+            },
+        );
+        self.apply_changes(changes, ctx);
+        let path_future = LocalShellState::handle(ctx)
+            .update(ctx, |shell, ctx| shell.get_interactive_path_env_var(ctx));
+        ctx.spawn(path_future, move |me, path_env, ctx| {
+            me.spawn_shell(uuid, path_env, ctx)
+        });
+    }
+
+    fn spawn_shell(
+        &mut self,
+        uuid: String,
+        path_env: Option<String>,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        let shell_path = user_shell(ctx);
+        let Some(run) = self.shells.get_mut(&uuid) else {
+            return;
+        };
+        let (process, driver) =
+            match shell::spawn(&shell_path, &run.command, &self.cwd, path_env.as_deref()) {
+                Ok(spawned) => spawned,
+                Err(err) => {
+                    log::warn!("Native chat: couldn't start the user's shell: {err}");
+                    let note = format!("não foi possível rodar o comando: {err}");
+                    self.drop_shell(&uuid, "", &note, ctx);
+                    return;
+                }
+            };
+        let events = process.events();
+        run.process = Some(process);
+        ctx.spawn(driver, |_, (), _| {});
+        ctx.spawn_stream_local(
+            events,
+            move |me, event, ctx| me.on_shell_event(&uuid, event, ctx),
+            |_, _| {},
+        );
+    }
+
+    fn on_shell_event(&mut self, uuid: &str, event: ShellEvent, ctx: &mut ModelContext<Self>) {
+        if !self.shells.contains_key(uuid) {
+            return;
+        }
+        match event {
+            ShellEvent::Output(output) => {
+                let changes = self.conversation.set_shell_output(uuid, output);
+                self.apply_changes(changes, ctx);
+            }
+            ShellEvent::Exited { output, exit_code } => {
+                let Some(run) = self.shells.remove(uuid) else {
+                    return;
+                };
+                let text = shell::message(&run.command, &output, exit_code);
+                let shown = shell::parse_message(&text).and_then(|command| command.output);
+                let changes = self
+                    .conversation
+                    .set_shell_output(uuid, shown.unwrap_or(output));
+                self.apply_changes(changes, ctx);
+                let message = ComposedMessage {
+                    blocks: vec![OutgoingBlock::Text(text.clone())],
+                    text,
+                    images: Vec::new(),
+                };
+                self.send_as(uuid.to_owned(), None, message, ctx);
+                let changes = self
+                    .conversation
+                    .finish_shell_command(uuid, SystemTime::now());
+                self.apply_changes(changes, ctx);
+            }
+        }
+    }
+
+    /// Ends the shell command `uuid` without telling Claude about it.
+    fn drop_shell(&mut self, uuid: &str, output: &str, note: &str, ctx: &mut ModelContext<Self>) {
+        self.shells.remove(uuid);
+        let mut changes = self
+            .conversation
+            .set_shell_output(uuid, shell::with_note(output, note));
+        changes.extend(
+            self.conversation
+                .finish_shell_command(uuid, SystemTime::now()),
+        );
+        self.apply_changes(changes, ctx);
+    }
+
+    /// Stops the shell commands the user is running. Returns false when there are none.
+    fn interrupt_shells(&mut self, ctx: &mut ModelContext<Self>) -> bool {
+        let uuids: Vec<String> = self.shells.keys().cloned().collect();
+        for uuid in &uuids {
+            let output = match self.conversation.item(uuid) {
+                Some(TimelineItem::User(message)) => message
+                    .command
+                    .as_ref()
+                    .and_then(|command| command.output.clone()),
+                Some(_) | None => None,
+            };
+            self.drop_shell(uuid, &output.unwrap_or_default(), "interrompido", ctx);
+        }
+        !uuids.is_empty()
     }
 
     /// Asks the CLI to drop the queued message `uuid`; see
@@ -1124,7 +1503,11 @@ impl ClaudeChatSession {
         self.write(protocol::user_message_line(&uuid, &command, &[]));
     }
 
+    /// Stops the user's shell commands, or Claude when none is running.
     pub fn interrupt(&mut self, ctx: &mut ModelContext<Self>) {
+        if self.interrupt_shells(ctx) {
+            return;
+        }
         if matches!(
             self.conversation.status(),
             ConversationStatus::Working { .. } | ConversationStatus::AwaitingUser
@@ -1386,6 +1769,26 @@ impl ClaudeChatSession {
             ChatProvider::Codex => self.with_codex(ctx, |client| client.file_suggestions(&query)),
         }
     }
+}
+
+fn shell_quoted(text: &str) -> String {
+    let escaped = if cfg!(windows) { "''" } else { "'\\''" };
+    format!("'{}'", text.replace('\'', escaped))
+}
+
+/// The shell the user's terminal opens.
+fn user_shell(ctx: &ModelContext<ClaudeChatSession>) -> PathBuf {
+    LocalShellState::as_ref(ctx)
+        .local_shell_info()
+        .map(|shell| shell.get_shell_path().clone())
+        .or_else(|| std::env::var_os("SHELL").map(PathBuf::from))
+        .unwrap_or_else(|| {
+            PathBuf::from(if cfg!(windows) {
+                "powershell.exe"
+            } else {
+                "/bin/sh"
+            })
+        })
 }
 
 /// The CLI that saved the conversation `session_id`: Codex when only Codex has it, else Claude.

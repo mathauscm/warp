@@ -234,6 +234,7 @@ fn items() -> Vec<TimelineItem> {
         }),
         TimelineItem::Tool(tool("Bash", json!({"command": "ls"}))),
         TimelineItem::Assistant(AssistantText {
+            uuid: None,
             id: "a1".to_owned(),
             markdown: "pronto".to_owned(),
             is_streaming: false,

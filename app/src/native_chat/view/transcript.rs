@@ -63,7 +63,9 @@ use self::markdown::Block;
 use self::paths::PathKind;
 use self::render::{RowContext, Style, icon};
 use self::viewport::{ScrollFollow, Viewport, ViewportState};
+use crate::browser;
 use crate::menu::{Event as MenuEvent, Menu, MenuItem, MenuItemFields};
+use crate::native_chat::artifacts::helpers::file_url;
 use crate::native_chat::design::{ChatDesign, ChatDesignEvent, Palette};
 use crate::native_chat::session::{ClaudeChatSession, ClaudeChatSessionEvent};
 use crate::util::bindings::CustomAction;
@@ -85,6 +87,17 @@ const EMPTY_STATE_ICON_SIZE: f32 = 96.;
 const ICON_FOLDER: &str = "bundled/svg/picolas-folder.svg";
 const ICON_ARROW_DOWN: &str = "bundled/svg/picolas-arrow-down.svg";
 const ICON_MENTION: &str = "bundled/svg/picolas-mention.svg";
+const ICON_ASK_BESIDE: &str = "bundled/svg/picolas-chat-beside.svg";
+const COPY_SHORTCUT: &str = if cfg!(target_os = "macos") {
+    "⌘C"
+} else {
+    "Ctrl+Shift+C"
+};
+const MENTION_SHORTCUT: &str = if cfg!(target_os = "macos") {
+    "⌘L"
+} else {
+    "Ctrl+Shift+L"
+};
 /// Space between the line a selection's drag ended on and the "Mencionar" pill.
 const MENTION_OFFSET: f32 = 6.;
 const MENTION_HEIGHT: f32 = 26.;
@@ -98,7 +111,15 @@ const SCROLL_BUTTON_MARGIN: f32 = 14.;
 pub enum TranscriptEvent {
     /// Text the user selected and wants to mention in the next message.
     Mention(String),
+    /// Selected text to ask about in a side chat that knows this conversation.
+    AskBeside(String),
+    /// Start another chat from a copy of this one that ends at the answer `at`.
+    Fork {
+        at: String,
+    },
     OpenArtifact(String),
+    /// Focus the chat's pane.
+    Focus,
     /// A text or code file to open in the editor beside the chat.
     OpenFile(PathBuf),
 }
@@ -140,6 +161,16 @@ pub enum TranscriptAction {
         tool_ids: Vec<String>,
         position: usize,
     },
+    /// Offers the ways to open a PDF, under the element saved as `anchor`.
+    OpenPdfMenu {
+        path: PathBuf,
+        anchor: String,
+    },
+    OpenInBrowser(PathBuf),
+    /// Opens a file in the browser pane.
+    OpenInBrowserPane(PathBuf),
+    OpenInDefaultApp(PathBuf),
+    RevealPath(PathBuf),
     ScrollToBottom,
     SelectionChanged {
         text: Option<String>,
@@ -147,6 +178,12 @@ pub enum TranscriptAction {
         ended_drag: Option<SelectionDragEnd>,
     },
     Mention,
+    AskBeside,
+    Fork {
+        at: String,
+    },
+    SignIn,
+    RetryLogin,
     CopySelection,
     /// A right-click at this window position.
     OpenContextMenu(Vector2F),
@@ -568,6 +605,8 @@ impl TranscriptView {
             view: self,
             items: session.conversation().items(),
             cwd: session.cwd(),
+            can_fork: session.can_fork(),
+            login: session.login_state(),
             style: &style,
             row: index,
             now: SystemTime::now(),
@@ -774,13 +813,24 @@ impl TranscriptView {
     }
 
     fn mention_selection(&mut self, ctx: &mut ViewContext<Self>) {
-        let Some(text) = self.selection.take() else {
-            return;
-        };
+        if let Some(text) = self.take_selection(ctx) {
+            ctx.emit(TranscriptEvent::Mention(text));
+        }
+    }
+
+    fn ask_beside(&mut self, ctx: &mut ViewContext<Self>) {
+        if let Some(text) = self.take_selection(ctx) {
+            ctx.emit(TranscriptEvent::AskBeside(text));
+        }
+    }
+
+    /// Clears the selection, returning its text.
+    fn take_selection(&mut self, ctx: &mut ViewContext<Self>) -> Option<String> {
+        let text = self.selection.take()?;
         self.selection_handle.clear();
         self.mention = None;
-        ctx.emit(TranscriptEvent::Mention(text));
         ctx.notify();
+        Some(text)
     }
 
     /// Opens the right-click menu at `position`, in window coordinates, leaving the selection as
@@ -793,16 +843,23 @@ impl TranscriptView {
         if self.selection.is_some() {
             items.push(
                 MenuItemFields::new("Copiar")
-                    .with_key_shortcut_label(Some("⌘C"))
+                    .with_key_shortcut_label(Some(COPY_SHORTCUT))
                     .with_on_select_action(TranscriptAction::CopySelection)
                     .into_item(),
             );
             items.push(
                 MenuItemFields::new("Mencionar")
-                    .with_key_shortcut_label(Some("⌘L"))
+                    .with_key_shortcut_label(Some(MENTION_SHORTCUT))
                     .with_on_select_action(TranscriptAction::Mention)
                     .into_item(),
             );
+            if self.session.as_ref(ctx).can_fork() {
+                items.push(
+                    MenuItemFields::new("Perguntar ao lado")
+                        .with_on_select_action(TranscriptAction::AskBeside)
+                        .into_item(),
+                );
+            }
         }
         if let Some(row) = self
             .list_state
@@ -818,10 +875,53 @@ impl TranscriptView {
         if items.is_empty() {
             return;
         }
+        self.show_context_menu(items, position - bounds.origin(), ctx);
+    }
+
+    fn show_context_menu(
+        &mut self,
+        items: Vec<MenuItem<TranscriptAction>>,
+        at: Vector2F,
+        ctx: &mut ViewContext<Self>,
+    ) {
         self.context_menu
             .update(ctx, |menu, ctx| menu.set_items(items, ctx));
-        self.context_menu_at = Some(position - bounds.origin());
+        self.context_menu_at = Some(at);
         ctx.notify();
+    }
+
+    fn open_pdf_menu(&mut self, path: &Path, anchor: &str, ctx: &mut ViewContext<Self>) {
+        let (Some(bounds), Some(anchor)) = (
+            ctx.element_position_by_id(&self.position_id),
+            ctx.element_position_by_id(anchor),
+        ) else {
+            ctx.open_file_path(path);
+            return;
+        };
+        let item = |label: &str, action: TranscriptAction| {
+            MenuItemFields::new(label)
+                .with_on_select_action(action)
+                .into_item()
+        };
+        let path = path.to_path_buf();
+        let items = vec![
+            item(
+                "Abrir no Picolas Code",
+                TranscriptAction::OpenInBrowserPane(path.clone()),
+            ),
+            item(
+                "Abrir no navegador",
+                TranscriptAction::OpenInBrowser(path.clone()),
+            ),
+            item(
+                "Abrir no leitor de PDF",
+                TranscriptAction::OpenInDefaultApp(path.clone()),
+            ),
+            item("Mostrar na pasta", TranscriptAction::RevealPath(path)),
+        ];
+        self.hovered_path = None;
+        let at = anchor.lower_left() + vec2f(0., PATH_TOOLTIP_OFFSET) - bounds.origin();
+        self.show_context_menu(items, at, ctx);
     }
 
     /// The text of a message row, for copying it whole.
@@ -1172,52 +1272,98 @@ impl TranscriptView {
         .finish()
     }
 
-    fn render_mention_pill(&self, style: &Style) -> Box<dyn Element> {
-        let palette = style.palette.clone();
-        let ui = style.ui;
-        let font_size = style.sizes.small_font_size;
-        let icon_size = style.sizes.small_icon_size;
-        Hoverable::new(self.mouse("mention"), move |state| {
-            let background = if state.is_hovered() {
-                palette.surface_hover.0
-            } else {
-                palette.surface.0
-            };
-            let content = Flex::row()
-                .with_main_axis_size(MainAxisSize::Min)
-                .with_cross_axis_alignment(CrossAxisAlignment::Center)
-                .with_spacing(6.)
-                .with_child(icon(ICON_MENTION, palette.text_muted.0, icon_size))
-                .with_child(
-                    Text::new_inline("Mencionar", ui, font_size)
-                        .with_color(palette.text.0)
-                        .with_style(Properties::default().weight(Weight::Medium))
-                        .with_selectable(false)
+    /// What to do with the selection: mention it, or ask about it in a side chat.
+    fn render_selection_pill(&self, style: &Style, can_ask_beside: bool) -> Box<dyn Element> {
+        let palette = &style.palette;
+        let mut segments = Flex::row()
+            .with_main_axis_size(MainAxisSize::Min)
+            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_child(self.render_pill_segment(
+                style,
+                "mention",
+                ICON_MENTION,
+                "Mencionar",
+                Some(MENTION_SHORTCUT),
+                TranscriptAction::Mention,
+            ));
+        if can_ask_beside {
+            segments.add_child(
+                ConstrainedBox::new(
+                    Container::new(Empty::new().finish())
+                        .with_background_color(palette.border_strong.0)
                         .finish(),
                 )
-                .with_child(
-                    Text::new_inline("⌘L", ui, font_size)
-                        .with_color(palette.text_faint.0)
-                        .with_selectable(false)
-                        .finish(),
-                )
-                .finish();
-            Container::new(
-                ConstrainedBox::new(content)
-                    .with_height(MENTION_HEIGHT)
-                    .finish(),
-            )
-            .with_horizontal_padding(10.)
-            .with_background_color(background)
+                .with_width(1.)
+                .with_height(MENTION_HEIGHT)
+                .finish(),
+            );
+            segments.add_child(self.render_pill_segment(
+                style,
+                "ask-beside",
+                ICON_ASK_BESIDE,
+                "Perguntar ao lado",
+                None,
+                TranscriptAction::AskBeside,
+            ));
+        }
+        Container::new(segments.finish())
+            .with_background_color(palette.surface.0)
             .with_border(Border::all(1.).with_border_color(palette.border_strong.0))
             .with_corner_radius(CornerRadius::with_all(Radius::Pixels(MENTION_HEIGHT / 2.)))
             .with_drop_shadow(DropShadow::new_with_standard_offset_and_spread(
                 palette.shadow.0,
             ))
             .finish()
+    }
+
+    fn render_pill_segment(
+        &self,
+        style: &Style,
+        key: &str,
+        icon_path: &'static str,
+        label: &'static str,
+        shortcut: Option<&'static str>,
+        action: TranscriptAction,
+    ) -> Box<dyn Element> {
+        let palette = style.palette.clone();
+        let ui = style.ui;
+        let font_size = style.sizes.small_font_size;
+        let icon_size = style.sizes.small_icon_size;
+        Hoverable::new(self.mouse(key), move |state| {
+            let mut content = Flex::row()
+                .with_main_axis_size(MainAxisSize::Min)
+                .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                .with_spacing(6.)
+                .with_child(icon(icon_path, palette.text_muted.0, icon_size))
+                .with_child(
+                    Text::new_inline(label, ui, font_size)
+                        .with_color(palette.text.0)
+                        .with_style(Properties::default().weight(Weight::Medium))
+                        .with_selectable(false)
+                        .finish(),
+                );
+            if let Some(shortcut) = shortcut {
+                content.add_child(
+                    Text::new_inline(shortcut, ui, font_size)
+                        .with_color(palette.text_faint.0)
+                        .with_selectable(false)
+                        .finish(),
+                );
+            }
+            let mut segment = Container::new(
+                ConstrainedBox::new(content.finish())
+                    .with_height(MENTION_HEIGHT)
+                    .finish(),
+            )
+            .with_horizontal_padding(10.)
+            .with_corner_radius(CornerRadius::with_all(Radius::Pixels(MENTION_HEIGHT / 2.)));
+            if state.is_hovered() {
+                segment = segment.with_background_color(palette.surface_hover.0);
+            }
+            segment.finish()
         })
         .with_cursor(Cursor::PointingHand)
-        .on_click(|ctx, _, _| ctx.dispatch_typed_action(TranscriptAction::Mention))
+        .on_click(move |ctx, _, _| ctx.dispatch_typed_action(action.clone()))
         .finish()
     }
 }
@@ -1467,7 +1613,7 @@ impl View for TranscriptView {
                 );
                 stack.add_positioned_overlay_child(
                     ScrollFollow::new(
-                        self.render_mention_pill(&style),
+                        self.render_selection_pill(&style, session.can_fork()),
                         self.viewport.clone(),
                         scroll_start,
                     )
@@ -1526,6 +1672,21 @@ impl TypedActionView for TranscriptView {
             TranscriptAction::HoverPath { id, path, hovered } => {
                 self.set_hovered_path(id, path, *hovered, ctx);
             }
+            TranscriptAction::OpenPdfMenu { path, anchor } => {
+                self.open_pdf_menu(path, anchor, ctx);
+            }
+            TranscriptAction::OpenInBrowser(path) => {
+                browser::external::open_in_browser(path.clone(), ctx);
+            }
+            TranscriptAction::OpenInBrowserPane(path) => {
+                // Focusing this chat first makes the browser open beside it.
+                ctx.emit(TranscriptEvent::Focus);
+                ctx.dispatch_typed_action_deferred(WorkspaceAction::OpenBrowser {
+                    url: Some(file_url(path)),
+                });
+            }
+            TranscriptAction::OpenInDefaultApp(path) => ctx.open_file_path(path),
+            TranscriptAction::RevealPath(path) => ctx.open_file_path_in_explorer(path),
             TranscriptAction::OpenImage {
                 message_id,
                 position,
@@ -1544,6 +1705,18 @@ impl TypedActionView for TranscriptView {
                 self.on_selection_changed(text.clone(), *ended_drag, ctx);
             }
             TranscriptAction::Mention => self.mention_selection(ctx),
+            TranscriptAction::AskBeside => self.ask_beside(ctx),
+            TranscriptAction::Fork { at } => {
+                ctx.emit(TranscriptEvent::Fork { at: at.clone() });
+            }
+            TranscriptAction::SignIn => {
+                self.session
+                    .update(ctx, |session, ctx| session.sign_in(ctx));
+            }
+            TranscriptAction::RetryLogin => {
+                self.session
+                    .update(ctx, |session, ctx| session.retry_after_login(ctx));
+            }
             TranscriptAction::CopySelection => self.copy_selection(ctx),
             TranscriptAction::OpenContextMenu(position) => self.open_context_menu(*position, ctx),
             TranscriptAction::CopyRow(row) => {

@@ -49,6 +49,55 @@ impl ChunkBuffer {
     }
 }
 
+/// How often the loudness is measured.
+const LEVELS_PER_SECOND: u32 = 20;
+/// Loudness drawn as silence and as the loudest, in dBFS: from a quiet room to close, clear speech.
+const SILENCE_DB: f32 = -50.0;
+const LOUD_DB: f32 = -14.0;
+
+/// How loud the audio was at regular moments, for showing that the microphone picks something up.
+#[derive(Debug)]
+pub(crate) struct LevelMeter {
+    window: usize,
+    sum_of_squares: f32,
+    measured: usize,
+    levels: Vec<f32>,
+}
+
+impl LevelMeter {
+    pub(crate) fn new(sample_rate: u32) -> Self {
+        Self {
+            window: (sample_rate / LEVELS_PER_SECOND).max(1) as usize,
+            sum_of_squares: 0.0,
+            measured: 0,
+            levels: Vec::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, samples: &[f32]) {
+        for sample in samples {
+            self.sum_of_squares += sample * sample;
+            self.measured += 1;
+            if self.measured == self.window {
+                let rms = (self.sum_of_squares / self.window as f32).sqrt();
+                self.levels.push(level(rms));
+                self.sum_of_squares = 0.0;
+                self.measured = 0;
+            }
+        }
+    }
+
+    /// The latest `count` levels, from 0 (silence) to 1, in order.
+    pub(crate) fn latest(&self, count: usize) -> Vec<f32> {
+        self.levels[self.levels.len().saturating_sub(count)..].to_vec()
+    }
+}
+
+fn level(rms: f32) -> f32 {
+    let db = 20.0 * rms.max(f32::MIN_POSITIVE).log10();
+    ((db - SILENCE_DB) / (LOUD_DB - SILENCE_DB)).clamp(0.0, 1.0)
+}
+
 /// How many output samples `input_len` input samples make at `ratio` (output rate / input rate).
 pub(crate) fn resampled_len(input_len: usize, ratio: f64) -> usize {
     (input_len as f64 * ratio).ceil() as usize

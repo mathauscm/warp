@@ -1285,3 +1285,93 @@ fn skill_commands_show_once_without_their_prompt() {
     assert_eq!(last.text, "/linear crie um card");
     assert_eq!(last.command.as_ref().unwrap().name, "linear");
 }
+
+#[test]
+fn shell_command_keeps_one_bubble_until_claude_answers() {
+    let mut conversation = Conversation::new(None);
+    conversation.initialized = true;
+    conversation.start_shell_command("s1", "ls", start_time());
+    assert!(matches!(
+        conversation.status(),
+        ConversationStatus::Working { .. }
+    ));
+    conversation.set_shell_output("s1", "a".to_owned());
+
+    let text = shell::message("ls", "a\nb\n", Some(0));
+    conversation.push_local_user_message("s1", &text, Vec::new(), start_time());
+    conversation.finish_shell_command("s1", start_time());
+    assert!(matches!(
+        conversation.status(),
+        ConversationStatus::Working { .. }
+    ));
+    let [TimelineItem::User(message)] = conversation.items() else {
+        panic!("expected a single user message");
+    };
+    assert_eq!(message.text, "!ls");
+    assert_eq!(
+        message.command.as_ref().unwrap().output.as_deref(),
+        Some("a")
+    );
+}
+
+#[test]
+fn stopped_shell_command_leaves_the_chat_idle() {
+    let mut conversation = Conversation::new(None);
+    conversation.initialized = true;
+    conversation.start_shell_command("s1", "sleep 9", start_time());
+    conversation.finish_shell_command("s1", start_time());
+    assert_eq!(conversation.status(), ConversationStatus::Idle);
+}
+
+#[test]
+fn missing_login_shows_once_and_the_turn_can_be_sent_again() {
+    let mut conversation = Conversation::new(None);
+    conversation.push_local_user_message("u1", "oi", Vec::new(), start_time());
+    for line in [
+        json!({"type": "assistant", "uuid": "a1", "error": "authentication_failed", "message": {
+            "id": "m1", "model": "<synthetic>", "role": "assistant",
+            "content": [{"type": "text", "text": "Not logged in \u{b7} Please run /login"}],
+        }}),
+        json!({"type": "result", "subtype": "success", "is_error": true,
+            "result": "Not logged in \u{b7} Please run /login"}),
+    ] {
+        let message = StdoutMessage::parse_line(&line.to_string()).unwrap();
+        conversation.apply(message, start_time());
+    }
+    assert!(conversation.needs_login());
+    let notices = conversation
+        .items()
+        .iter()
+        .filter(|item| matches!(item, TimelineItem::Notice(_)))
+        .count();
+    assert_eq!(notices, 1);
+
+    conversation.remove_failed_turn("u1");
+    assert!(conversation.items().is_empty());
+    assert!(!conversation.needs_login());
+}
+
+#[test]
+fn answers_know_the_transcript_entry_they_end_in() {
+    let mut conversation = Conversation::new(None);
+    let line = json!({"type": "assistant", "uuid": "a1", "message": {
+        "id": "m1", "model": "claude", "role": "assistant",
+        "content": [{"type": "text", "text": "ok"}],
+    }});
+    conversation.apply(
+        StdoutMessage::parse_line(&line.to_string()).unwrap(),
+        start_time(),
+    );
+    let [TimelineItem::Assistant(text)] = conversation.items() else {
+        panic!("expected the answer");
+    };
+    assert_eq!(text.uuid.as_deref(), Some("a1"));
+
+    let mut items = conversation.items().to_vec();
+    items.push(items[0].clone());
+    if let Some(TimelineItem::Assistant(text)) = items.last_mut() {
+        text.uuid = Some("a2".to_owned());
+    }
+    crate::history::truncate_after_answer(&mut items, "a1");
+    assert_eq!(items.len(), 1);
+}

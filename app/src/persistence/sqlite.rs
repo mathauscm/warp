@@ -2432,6 +2432,8 @@ fn read_node(conn: &mut SqliteConnection, node: model::PaneNode) -> Result<PaneN
                         model: None,
                         draft: None,
                         artifact_kind: None,
+                        fork: None,
+                        mention: None,
                     })
                 }
                 AI_DOCUMENT_PANE_KIND => {

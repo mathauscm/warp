@@ -1,4 +1,4 @@
-use super::{ChunkBuffer, downmix, resampled_len};
+use super::{ChunkBuffer, LevelMeter, downmix, resampled_len};
 
 #[test]
 fn downmixes_interleaved_channels() {
@@ -28,4 +28,20 @@ fn counts_resampled_samples() {
     assert_eq!(resampled_len(480, 16_000. / 48_000.), 160);
     assert_eq!(resampled_len(100, 16_000. / 24_000.), 67);
     assert_eq!(resampled_len(10, 2.), 20);
+}
+
+#[test]
+fn measures_loudness_at_regular_moments() {
+    // 5 samples per level.
+    let mut meter = LevelMeter::new(100);
+    meter.push(&[0.0; 7]);
+    meter.push(&[0.0; 3]);
+    meter.push(&[0.9; 5]);
+    meter.push(&[0.03; 5]);
+    meter.push(&[0.9; 4]);
+    let levels = meter.latest(10);
+    assert_eq!(levels.len(), 4);
+    assert_eq!(levels[..3], [0.0, 0.0, 1.0]);
+    assert!(levels[3] > 0.0 && levels[3] < 1.0);
+    assert_eq!(meter.latest(2), levels[2..]);
 }

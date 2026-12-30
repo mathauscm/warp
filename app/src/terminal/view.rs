@@ -9596,7 +9596,22 @@ impl TerminalView {
         }
     }
 
+    /// Outside macOS, where ⌘D does it, Ctrl+D at the prompt splits the pane. A running program
+    /// still gets it as the end of its input.
+    fn should_split_on_ctrl_d(&self) -> bool {
+        if cfg!(target_os = "macos") {
+            return false;
+        }
+        let model = self.model.lock();
+        let block_list = model.block_list();
+        block_list.is_bootstrapped() && !block_list.active_block().is_active_and_long_running()
+    }
+
     fn ctrl_d(&mut self, ctx: &mut ViewContext<Self>) {
+        if self.should_split_on_ctrl_d() {
+            ctx.emit(Event::Pane(PaneEvent::SplitRight(None)));
+            return;
+        }
         let arc = self.model.clone();
         let mut model = arc.lock();
 
@@ -22758,6 +22773,10 @@ impl TerminalView {
                 ctx.emit(Event::ShowCommandSearch(options.clone()));
             }
             InputEvent::CtrlD => {
+                if self.should_split_on_ctrl_d() {
+                    ctx.emit(Event::Pane(PaneEvent::SplitRight(None)));
+                    return;
+                }
                 ctx.emit(Event::CtrlD);
             }
             InputEvent::CtrlC { cleared_buffer_len } => {

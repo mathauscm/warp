@@ -42,6 +42,44 @@ impl ChatWorkspace {
     }
 }
 
+/// The conversation a new chat starts from a copy of, leaving the original as it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatFork {
+    pub session_id: String,
+    /// The transcript entry of the last answer to copy; `None` copies the whole conversation.
+    pub at: Option<String>,
+    pub title: String,
+    pub kind: ForkKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForkKind {
+    /// Shows the copied messages and goes on from them.
+    Branch,
+    /// A question on the side: Claude knows the conversation, but the chat starts out empty.
+    SideChat,
+}
+
+impl ChatFork {
+    /// What the new chat is called, without piling up the suffixes of forks of forks.
+    pub fn chat_title(&self) -> String {
+        let suffixes = [ForkKind::Branch, ForkKind::SideChat].map(ForkKind::title_suffix);
+        let title = suffixes.iter().fold(self.title.as_str(), |title, suffix| {
+            title.strip_suffix(suffix).unwrap_or(title)
+        });
+        format!("{title}{}", self.kind.title_suffix())
+    }
+}
+
+impl ForkKind {
+    fn title_suffix(self) -> &'static str {
+        match self {
+            Self::Branch => " (fork)",
+            Self::SideChat => " (chat lateral)",
+        }
+    }
+}
+
 /// What a chat pane restores from: the conversation and the folder Claude runs in.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClaudeChatPaneSnapshot {
@@ -60,6 +98,11 @@ pub struct ClaudeChatPaneSnapshot {
     /// The kind of artifact (`ArtifactKind::as_str`) the first message asks for, from a gallery
     /// tile. Not persisted.
     pub artifact_kind: Option<String>,
+    /// The conversation a new chat branches off from. Not persisted: the chat becomes a
+    /// conversation of its own with its first message.
+    pub fork: Option<ChatFork>,
+    /// Quoted text the composer starts with. Not persisted.
+    pub mention: Option<String>,
 }
 
 impl ClaudeChatPaneSnapshot {
@@ -73,6 +116,8 @@ impl ClaudeChatPaneSnapshot {
             model: None,
             draft: None,
             artifact_kind: None,
+            fork: None,
+            mention: None,
         }
     }
 
@@ -86,6 +131,8 @@ impl ClaudeChatPaneSnapshot {
             model: None,
             draft: None,
             artifact_kind: None,
+            fork: None,
+            mention: None,
         }
     }
 

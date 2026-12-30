@@ -22,6 +22,7 @@ fn user(id: &str, seconds: u64) -> TimelineItem {
 
 fn assistant(id: &str, seconds: u64) -> TimelineItem {
     TimelineItem::Assistant(AssistantText {
+        uuid: None,
         id: id.to_owned(),
         markdown: format!("text {id}"),
         is_streaming: false,

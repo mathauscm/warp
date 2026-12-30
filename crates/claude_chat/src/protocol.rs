@@ -906,6 +906,14 @@ pub struct ToolResultMeta {
 
 /// The text of the user frame the CLI emits when a turn is interrupted.
 pub const INTERRUPT_MARKER: &str = "[Request interrupted by user";
+/// The `error` of an assistant message whose turn failed for lack of a valid login.
+pub const AUTHENTICATION_FAILED: &str = "authentication_failed";
+
+/// Whether an error's text says the user has to log in again.
+pub fn is_login_error(text: &str) -> bool {
+    text.contains("Please run /login") || text.contains("Not logged in")
+}
+
 pub const LOCAL_COMMAND_STDOUT_OPEN: &str = "<local-command-stdout>";
 pub const LOCAL_COMMAND_STDOUT_CLOSE: &str = "</local-command-stdout>";
 

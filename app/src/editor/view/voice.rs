@@ -189,6 +189,11 @@ impl EditorView {
         ctx.notify();
     }
 
+    /// Ends dictation without inserting any text.
+    pub fn discard_voice_input(&mut self, ctx: &mut ViewContext<Self>) {
+        self.stop_voice_input(true, ctx);
+    }
+
     pub(super) fn stop_transcribing_voice_input(&mut self, ctx: &mut ViewContext<Self>) {
         let mut state = self.voice_input_state.clone();
         if let Some(handle) = state.recording_handle.take() {
